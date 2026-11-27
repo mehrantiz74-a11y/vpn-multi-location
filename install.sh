@@ -1,0 +1,2097 @@
+#!/bin/bash
+# =============================================================================
+# psiphon-multiloc-installer.sh
+# Psiphon multi-location backend + auto-IP watchdog + optional 3x-ui wiring
+#
+# نصب سایفون چندلوکیشن، واچ‌داگ تعویض خودکار آی‌پی، بهینه‌سازی سرعت،
+# و (اختیاری) ساخت اینباند/خروجی/مسیریابی در پنل 3x-ui
+#
+# This script sets up the LOCAL BACKEND only by default:
+#   - One Psiphon instance per country (SOCKS 127.0.0.1:400XX, HTTP 127.0.0.1:410XX)
+#   - A free Cloudflare WARP account (wgcf) exposed as SOCKS 127.0.0.1:40100
+#   - loc-watchdog.timer (every 3 minutes) to replace a bad/slow Psiphon server
+#   - BBR + larger TCP buffers + 1 GiB swap
+#
+# It does NOT install 3x-ui / x-ui, and it does not touch a remote panel unless
+# YOU opt in to the x-ui automation (menu question, or:  ./script.sh xui).
+# After the backend is up, point each xray/x-ui inbound at the matching local
+# SOCKS port — or let the optional automation write those three pieces for you.
+#
+# Requirements: Ubuntu 24.04, root, x86_64.  ~100 MB RAM per country + 250 MB free.
+# Idempotent where possible.  No panel passwords, UUIDs, or domains are bundled.
+#
+# Usage:
+#   sudo bash psiphon-multiloc-installer.sh
+#   sudo bash psiphon-multiloc-installer.sh --all --yes
+#   sudo bash psiphon-multiloc-installer.sh --countries DE,NL,US --yes --skip-xui
+#   sudo bash psiphon-multiloc-installer.sh add CH
+#   sudo bash psiphon-multiloc-installer.sh remove JP
+#   sudo bash psiphon-multiloc-installer.sh status
+#   sudo bash psiphon-multiloc-installer.sh pick de
+#   sudo bash psiphon-multiloc-installer.sh xui
+#   sudo bash psiphon-multiloc-installer.sh xui --map 'DE=2083,US=2443' --template-port 443 --yes
+#
+# After install, the same script is copied to /usr/local/sbin/psiphon-multiloc
+# so you can run:  sudo psiphon-multiloc add SE
+# =============================================================================
+set -euo pipefail
+
+VERSION="1.0.0"
+export LANG="${LANG:-C.UTF-8}"
+export LC_ALL="${LC_ALL:-C.UTF-8}"
+
+# Paths (PREFIX is only for dry-run tests on a non-system directory)
+PREFIX="${PREFIX:-}"
+PSI_DIR="${PREFIX}/opt/psiphon"
+CONF_DIR="${PREFIX}/etc/psiphon-multiloc"
+LOCFILE="${CONF_DIR}/locations.conf"
+WARP_DIR="${PREFIX}/root/warp"
+WATCHDOG="${PREFIX}/usr/local/sbin/loc-watchdog.sh"
+SYSCTL_FILE="${PREFIX}/etc/sysctl.d/99-speed.conf"
+UNIT_DIR="${PREFIX}/etc/systemd/system"
+LOGROTATE_FILE="${PREFIX}/etc/logrotate.d/loc-watchdog"
+SWAPFILE="${PREFIX}/swapfile"
+BACKUP_DIR="${PREFIX}/root/psiphon-multiloc-backups"
+XUI_DB="${XUI_DB:-${PREFIX}/etc/x-ui/x-ui.db}"
+XUI_PORTS="${CONF_DIR}/xui-ports.conf"
+EXAMPLE_JSON="${CONF_DIR}/xray-outbounds.example.json"
+
+# Official public Psiphon remote-server-list parameters (not a secret; used by ConsoleClient).
+PSI_PUBKEY='MIICIDANBgkqhkiG9w0BAQEFAAOCAg0AMIICCAKCAgEAt7Ls+/39r+T6zNW7GiVpJfzq/xvL9SBH5rIFnk0RXYEYavax3WS6HOD35eTAqn8AniOwiH+DOkvgSKF2caqk/y1dfq47Pdymtwzp9ikpB1C5OfAysXzBiwVJlCdajBKvBZDerV1cMvRzCKvKwRmvDmHgphQQ7WfXIGbRbmmk6opMBh3roE42KcotLFtqp0RRwLtcBRNtCdsrVsjiI1Lqz/lH+T61sGjSjQ3CHMuZYSQJZo/KrvzgQXpkaCTdbObxHqb6/+i1qaVOfEsvjoiyzTxJADvSytVtcTjijhPEV6XskJVHE1Zgl+7rATr/pDQkw6DPCNBS1+Y6fy7GstZALQXwEDN/qhQI9kWkHijT8ns+i1vGg00Mk/6J75arLhqcodWsdeG/M/moWgqQAnlZAGVtJI1OgeF5fsPpXu4kctOfuZlGjVZXQNW34aOzm8r8S0eVZitPlbhcPiR4gT/aSMz/wd8lZlzZYsje/Jr8u/YtlwjjreZrGRmG8KMOzukV3lLmMppXFMvl4bxv6YFEmIuTsOhbLTwFgh7KYNjodLj/LsqRVfwz31PgWQFTEPICV7GCvgVlPRxnofqKSjgTWI4mxDhBpVcATvaoBl1L/6WLbFvBsoAUBItWwctO2xalKxF5szhGm8lccoc5MZr8kfE0uxMgsxz4er68iCID+rsCAQM='
+# Official Psiphon remote-server-list signature key (public, not a secret).
+# Do not wrap or break this value.
+
+# RAM budget used before adding each country
+PSI_RAM_MB=100
+MIN_KEEP_FREE_MB=250
+WARP_SOCKS_PORT=40100
+
+# CLI flags
+ASSUME_YES=0
+SKIP_WARP=0
+SKIP_TUNE=0
+SKIP_XUI=0
+FORCE_RAM=0
+WANT_ALL=0
+WANT_COUNTRIES=""
+XUI_MAP_ARG=""
+XUI_TEMPLATE_PORT=""
+DRY_RUN=0
+
+# shellcheck disable=SC2034
+declare -A CC_NAME_EN CC_NAME_FA CC_FLAG CC_SOCKS CC_HTTP CC_GOOD CC_SUGGESTED
+
+init_catalog() {
+  # cc | English | Persian | flag | socks | http | goodMbps | suggested public inbound port
+  local cc en fa flag socks http good pub
+  while IFS='|' read -r cc en fa flag socks http good pub; do
+    [ -z "${cc:-}" ] && continue
+    CC_NAME_EN["$cc"]="$en"
+    CC_NAME_FA["$cc"]="$fa"
+    CC_FLAG["$cc"]="$flag"
+    CC_SOCKS["$cc"]="$socks"
+    CC_HTTP["$cc"]="$http"
+    CC_GOOD["$cc"]="$good"
+    CC_SUGGESTED["$cc"]="$pub"
+  done <<'CATALOG'
+DE|Germany|آلمان|🇩🇪|40001|41001|10|2083
+NL|Netherlands|هلند|🇳🇱|40002|41002|10|8443
+US|United States|آمریکا|🇺🇸|40003|41003|4|2443
+GB|United Kingdom|انگلیس|🇬🇧|40004|41004|8|3443
+FR|France|فرانسه|🇫🇷|40005|41005|10|4443
+SE|Sweden|سوئد|🇸🇪|40006|41006|15|5443
+DK|Denmark|دانمارک|🇩🇰|40007|41007|15|6443
+IT|Italy|ایتالیا|🇮🇹|40008|41008|8|7443
+BE|Belgium|بلژیک|🇧🇪|40009|41009|8|9443
+CZ|Czechia|چک|🇨🇿|40010|41010|8|10443
+FI|Finland|فنلاند|🇫🇮|40011|41011|8|11443
+CH|Switzerland|سوئیس|🇨🇭|40012|41012|8|12443
+AT|Austria|اتریش|🇦🇹|40013|41013|8|13443
+NO|Norway|نروژ|🇳🇴|40014|41014|10|14443
+PL|Poland|لهستان|🇵🇱|40015|41015|8|15443
+RO|Romania|رومانی|🇷🇴|40016|41016|8|16443
+ES|Spain|اسپانیا|🇪🇸|40017|41017|8|17443
+IE|Ireland|ایرلند|🇮🇪|40018|41018|8|18443
+CATALOG
+  # Recommended default set (the 11 that were proven useful).
+  RECOMMENDED=(DE NL US GB FR SE DK IT BE CZ FI)
+  MORE=(CH AT NO PL RO ES IE)
+}
+
+log()  { printf '%s\n' "$*"; }
+ok()   { printf '[OK] %s\n' "$*"; }
+warn() { printf '[!] %s\n' "$*" >&2; }
+die()  { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
+
+need_root() {
+  if [ -n "$PREFIX" ]; then
+    return 0
+  fi
+  [ "$(id -u)" -eq 0 ] || die "Run as root. / با کاربر ریشه اجرا کنید:  sudo bash $0"
+}
+
+is_systemd() {
+  [ -z "$PREFIX" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
+}
+
+confirm() {
+  local q=$1
+  if [ "$ASSUME_YES" = 1 ]; then
+    return 0
+  fi
+  if [ ! -t 0 ]; then
+    die "No TTY and --yes was not given. / ورودی تعاملی نیست؛ --yes بگذارید."
+  fi
+  local a
+  read -r -p "$q [y/N] " a || true
+  case "$a" in
+    y|Y|yes|YES|ب|بله) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+mem_available_mb() {
+  if [ -r /proc/meminfo ]; then
+    awk '/MemAvailable:/ {print int($2/1024)}' /proc/meminfo
+  else
+    echo 0
+  fi
+}
+
+installed_count() {
+  if [ -f "$LOCFILE" ]; then
+    grep -cE '^[a-z]{2}[[:space:]]' "$LOCFILE" 2>/dev/null || echo 0
+  else
+    echo 0
+  fi
+}
+
+ram_can_add() {
+  local avail need
+  avail=$(mem_available_mb)
+  need=$((PSI_RAM_MB + MIN_KEEP_FREE_MB))
+  if [ "$FORCE_RAM" = 1 ]; then
+    return 0
+  fi
+  if [ "$avail" -lt "$need" ]; then
+    warn "RAM: ${avail} MB available, need ~${PSI_RAM_MB} MB + ${MIN_KEEP_FREE_MB} MB free (have ${avail} MB)."
+    warn "رم کافی نیست. آزاد: ${avail} مگابایت. برای هر کشور حدود ${PSI_RAM_MB} مگابایت به‌علاوه ${MIN_KEEP_FREE_MB} مگابایت حاشیه لازم است."
+    return 1
+  fi
+  return 0
+}
+
+normalize_cc() {
+  echo "$1" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]'
+}
+
+cc_lower() {
+  echo "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+valid_cc() {
+  echo "$1" | grep -qE '^[A-Z]{2}$'
+}
+
+label_cc() {
+  local cc=$1
+  local flag=${CC_FLAG[$cc]:-}
+  local en=${CC_NAME_EN[$cc]:-$cc}
+  local fa=${CC_NAME_FA[$cc]:-}
+  if [ -n "$fa" ]; then
+    printf '%s %s (%s)' "$flag" "$en" "$fa"
+  else
+    printf '%s' "$en"
+  fi
+}
+
+# Allocate a stable SOCKS/HTTP port for a country code.
+ensure_ports_for() {
+  local cc=$1 name s h g
+  name=$(cc_lower "$cc")
+  # Prefer ports already recorded for this country (idempotent re-runs).
+  if [ -f "$LOCFILE" ]; then
+    s=$(awk -v n="$name" 'NF && $1 !~ /^#/ && $1==n {print $2; exit}' "$LOCFILE" || true)
+    h=$(awk -v n="$name" 'NF && $1 !~ /^#/ && $1==n {print $3; exit}' "$LOCFILE" || true)
+    g=$(awk -v n="$name" 'NF && $1 !~ /^#/ && $1==n {print $5; exit}' "$LOCFILE" || true)
+    if [ -n "${s:-}" ]; then
+      CC_SOCKS["$cc"]=$s
+      CC_HTTP["$cc"]=${h:-$((s+1000))}
+      CC_GOOD["$cc"]=${g:-${CC_GOOD[$cc]:-8}}
+      CC_NAME_EN["$cc"]=${CC_NAME_EN[$cc]:-$cc}
+      CC_FLAG["$cc"]=${CC_FLAG[$cc]:-}
+      return 0
+    fi
+  fi
+  if [ -n "${CC_SOCKS[$cc]:-}" ]; then
+    return 0
+  fi
+  local s=40019 h=41019 used
+  used="$(awk 'NF && $1 !~ /^#/ {print $2"\n"$3}' "$LOCFILE" 2>/dev/null || true)"
+  used="$used $WARP_SOCKS_PORT"
+  while echo "$used" | grep -qw "$s"; do
+    s=$((s + 1))
+    h=$((h + 1))
+    # never collide with the WARP test port
+    if [ "$s" = "$WARP_SOCKS_PORT" ]; then s=$((s + 1)); h=$((h + 1)); fi
+  done
+  CC_SOCKS["$cc"]=$s
+  CC_HTTP["$cc"]=$h
+  CC_GOOD["$cc"]=${CC_GOOD[$cc]:-8}
+  CC_NAME_EN["$cc"]=${CC_NAME_EN[$cc]:-$cc}
+  CC_FLAG["$cc"]=${CC_FLAG[$cc]:-}
+  # next suggested public port (20xxx-ish), unused by catalog
+  if [ -z "${CC_SUGGESTED[$cc]:-}" ]; then
+    CC_SUGGESTED["$cc"]=$((19443 + (s - 40019) * 1000))
+  fi
+}
+
+locfile_has() {
+  local name
+  name=$(cc_lower "$1")
+  [ -f "$LOCFILE" ] && awk -v n="$name" 'NF && $1 !~ /^#/ && $1==n {found=1} END{exit !found}' "$LOCFILE"
+}
+
+write_loc_line() {
+  local cc=$1 name socks http good
+  name=$(cc_lower "$cc")
+  socks=${CC_SOCKS[$cc]}
+  http=${CC_HTTP[$cc]}
+  good=${CC_GOOD[$cc]:-8}
+  mkdir -p "$CONF_DIR"
+  touch "$LOCFILE"
+  if locfile_has "$cc"; then
+    local tmp
+    tmp=$(mktemp)
+    awk -v n="$name" -v s="$socks" -v h="$http" -v c="$cc" -v g="$good" '
+      NF && $1 !~ /^#/ && $1==n { $0=n" "s" "h" "c" "g; }
+      { print }
+    ' "$LOCFILE" > "$tmp"
+    mv "$tmp" "$LOCFILE"
+  else
+    printf '%s %s %s %s %s\n' "$name" "$socks" "$http" "$cc" "$good" >> "$LOCFILE"
+  fi
+}
+
+remove_loc_line() {
+  local name tmp
+  name=$(cc_lower "$1")
+  [ -f "$LOCFILE" ] || return 0
+  tmp=$(mktemp)
+  awk -v n="$name" 'NF && $1 !~ /^#/ && $1==n { next } { print }' "$LOCFILE" > "$tmp"
+  mv "$tmp" "$LOCFILE"
+}
+
+list_installed_ccs() {
+  if [ ! -f "$LOCFILE" ]; then
+    return 0
+  fi
+  awk 'NF && $1 !~ /^#/ {print toupper($4 ? $4 : $1)}' "$LOCFILE"
+}
+
+detect_arch() {
+  local m
+  m=$(uname -m)
+  case "$m" in
+    x86_64|amd64) echo amd64 ;;
+    *) die "Unsupported architecture: $m (this installer needs x86_64). / این اسکریپت فقط روی x86_64 کار می‌کند." ;;
+  esac
+}
+
+download() {
+  # download <url> <dest>
+  local url=$1 dest=$2
+  mkdir -p "$(dirname "$dest")"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$dest" "$url"
+  else
+    wget -q -O "$dest" "$url"
+  fi
+}
+
+is_elf() {
+  [ -f "$1" ] && [ "$(head -c 4 "$1" 2>/dev/null | tr -d '\0')" = $'\x7fELF' ]
+}
+
+apt_install() {
+  if [ -n "$PREFIX" ] || [ "$DRY_RUN" = 1 ]; then
+    return 0
+  fi
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq curl ca-certificates python3 unzip iproute2 gawk coreutils procps sqlite3 >/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# Speed tuning (BBR + fq + 16 MB TCP buffers) and a 1 GiB swapfile
+# ---------------------------------------------------------------------------
+install_tune() {
+  if [ "$SKIP_TUNE" = 1 ]; then
+    return 0
+  fi
+  log "Applying TCP/BBR speed tuning... / در حال اعمال بهینه‌سازی سرعت..."
+  mkdir -p "$(dirname "$SYSCTL_FILE")"
+  cat > "$SYSCTL_FILE" <<'SYS'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_fastopen = 3
+net.core.somaxconn = 4096
+net.core.netdev_max_backlog = 16384
+net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.ip_local_port_range = 10240 65535
+SYS
+  if [ -z "$PREFIX" ]; then
+    modprobe tcp_bbr 2>/dev/null || true
+    sysctl -p "$SYSCTL_FILE" >/dev/null || sysctl --system >/dev/null || true
+    if ! sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null | grep -q bbr; then
+      warn "BBR could not be enabled (kernel may lack it). / BBR فعال نشد."
+    else
+      ok "BBR + fq + 16MB TCP buffers applied. / بهینه‌سازی TCP اعمال شد."
+    fi
+  fi
+
+  # 1 GiB swapfile (skip if at least 1 GiB swap already exists)
+  local swap_kb
+  swap_kb=$(awk '/SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  if [ "${swap_kb:-0}" -ge 1048576 ]; then
+    ok "Swap already present (>= 1 GiB). / سواپ از قبل وجود دارد."
+    return 0
+  fi
+  if [ -n "$PREFIX" ]; then
+    return 0
+  fi
+  log "Creating 1 GiB swapfile... / در حال ساخت فایل سواپ ۱ گیگابایتی..."
+  if [ ! -f "$SWAPFILE" ]; then
+    if ! fallocate -l 1G "$SWAPFILE" 2>/dev/null; then
+      dd if=/dev/zero of="$SWAPFILE" bs=1M count=1024 status=none
+    fi
+    chmod 600 "$SWAPFILE"
+    mkswap "$SWAPFILE" >/dev/null
+  fi
+  swapon "$SWAPFILE" 2>/dev/null || true
+  if ! grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
+    echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  fi
+  ok "1 GiB swap is ready. / سواپ ۱ گیگابایتی آماده است."
+}
+
+# ---------------------------------------------------------------------------
+# Psiphon binary + systemd template  psiphon@<cc>.service
+# ---------------------------------------------------------------------------
+install_psiphon_binary() {
+  mkdir -p "$PSI_DIR"
+  local dest="$PSI_DIR/psiphon-tunnel-core"
+  if [ -n "$PREFIX" ]; then
+    # dry-run: do not download a 10MB binary; leave a marker, then still write the unit
+    if [ ! -e "$dest" ]; then
+      printf 'dry-run-placeholder\n' > "$dest"
+      chmod 755 "$dest"
+    fi
+  elif is_elf "$dest"; then
+    ok "Psiphon binary already present. / باینری سایفون از قبل موجود است."
+  else
+    log "Downloading official Psiphon ConsoleClient (x86_64)... / در حال دانلود سایفون..."
+    local url='https://github.com/Psiphon-Labs/psiphon-tunnel-core-binaries/raw/master/linux/psiphon-tunnel-core-x86_64'
+    local alt='https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/master/linux/psiphon-tunnel-core-x86_64'
+    if ! download "$url" "$dest"; then
+      download "$alt" "$dest" || die "Failed to download psiphon-tunnel-core. Check GitHub access."
+    fi
+    chmod 755 "$dest"
+    is_elf "$dest" || die "Downloaded Psiphon binary is not a valid ELF file."
+    ok "Psiphon binary installed to $dest"
+  fi
+
+  if [ -z "$PREFIX" ]; then
+    if ! id -u psiphon >/dev/null 2>&1; then
+      useradd --system --home "$PSI_DIR" --shell /usr/sbin/nologin psiphon
+    fi
+    chown -R psiphon:psiphon "$PSI_DIR"
+    # keep the binary root-owned, world-executable
+    chown root:root "$dest"
+    chmod 755 "$dest"
+  fi
+
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT_DIR/psiphon@.service" <<'UNIT'
+[Unit]
+Description=Psiphon tunnel egress %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=psiphon
+Group=psiphon
+WorkingDirectory=/opt/psiphon/%i
+ExecStart=/opt/psiphon/psiphon-tunnel-core -config /opt/psiphon/%i/psiphon.config
+Restart=always
+RestartSec=5
+Environment=GOMEMLIMIT=60MiB
+Environment=GOGC=50
+MemoryMax=150M
+NoNewPrivileges=true
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  if is_systemd; then
+    systemctl daemon-reload
+  fi
+  ok "systemd template psiphon@.service is in place."
+}
+
+write_psiphon_config() {
+  local cc=$1 name socks http dir
+  name=$(cc_lower "$cc")
+  socks=${CC_SOCKS[$cc]}
+  http=${CC_HTTP[$cc]}
+  dir="$PSI_DIR/$name"
+  mkdir -p "$dir"
+  cat > "$dir/psiphon.config" <<EOF
+{
+  "LocalSocksProxyPort": ${socks},
+  "LocalHttpProxyPort": ${http},
+  "ListenInterface": "lo",
+  "EgressRegion": "${cc}",
+  "DataRootDirectory": "/opt/psiphon/${name}",
+  "PropagationChannelId": "FFFFFFFFFFFFFFFF",
+  "SponsorId": "FFFFFFFFFFFFFFFF",
+  "RemoteServerListDownloadFilename": "remote_server_list",
+  "RemoteServerListSignaturePublicKey": "${PSI_PUBKEY}",
+  "RemoteServerListUrl": "https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed",
+  "UseIndistinguishableTLS": true,
+  "EmitDiagnosticNotices": false,
+  "LimitTunnelProtocols": ["OSSH", "TLS-OSSH", "QUIC-OSSH", "SSH"]
+}
+EOF
+  if [ -z "$PREFIX" ] && id -u psiphon >/dev/null 2>&1; then
+    # DataRootDirectory inside the config is the real path even when PREFIX is set
+    # for production. Ownership:
+    chown -R psiphon:psiphon "$dir"
+  fi
+}
+
+start_psiphon_unit() {
+  local name
+  name=$(cc_lower "$1")
+  if is_systemd; then
+    systemctl enable --now "psiphon@${name}" >/dev/null
+  fi
+}
+
+stop_psiphon_unit() {
+  local name
+  name=$(cc_lower "$1")
+  if is_systemd; then
+    systemctl disable --now "psiphon@${name}" >/dev/null 2>&1 || true
+  fi
+}
+
+add_country() {
+  local cc
+  cc=$(normalize_cc "$1")
+  valid_cc "$cc" || die "Invalid country code: $1 (use two letters, e.g. DE)."
+  ensure_ports_for "$cc"
+  if locfile_has "$cc"; then
+    ok "$(label_cc "$cc") is already installed (SOCKS ${CC_SOCKS[$cc]}). / از قبل نصب است."
+    return 0
+  fi
+  if ! ram_can_add; then
+    if [ "$ASSUME_YES" = 1 ] && [ "$FORCE_RAM" != 1 ]; then
+      warn "Skipping $cc due to low RAM (use --force-ram to override)."
+      return 1
+    fi
+    if ! confirm "Add $cc anyway? / $cc با رم کم اضافه شود؟"; then
+      warn "Skipped $cc."
+      return 1
+    fi
+  fi
+  log "Adding $(label_cc "$cc")  SOCKS 127.0.0.1:${CC_SOCKS[$cc]}  HTTP 127.0.0.1:${CC_HTTP[$cc]}"
+  write_psiphon_config "$cc"
+  write_loc_line "$cc"
+  start_psiphon_unit "$cc"
+  ok "Psiphon $cc is configured."
+}
+
+remove_country() {
+  local cc name
+  cc=$(normalize_cc "$1")
+  name=$(cc_lower "$cc")
+  locfile_has "$cc" || die "$cc is not installed. / این کشور نصب نیست."
+  stop_psiphon_unit "$cc"
+  remove_loc_line "$cc"
+  # keep the data dir so a later re-add can reuse the cached server list
+  ok "Removed $cc (data kept in $PSI_DIR/$name). / کشور حذف شد؛ داده روی دیسک ماند."
+}
+
+# ---------------------------------------------------------------------------
+# WARP (wgcf free account) + local SOCKS 127.0.0.1:40100 via a tiny xray
+# ---------------------------------------------------------------------------
+github_latest_tag() {
+  # github_latest_tag owner/repo
+  local repo=$1 tag
+  tag=$(curl -fsSL "https://api.github.com/repos/${repo}/releases/latest" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)
+  echo "$tag"
+}
+
+install_warp() {
+  if [ "$SKIP_WARP" = 1 ]; then
+    warn "Skipping WARP (--skip-warp)."
+    return 0
+  fi
+  mkdir -p "$WARP_DIR"
+  chmod 700 "$WARP_DIR" 2>/dev/null || true
+
+  if [ -n "$PREFIX" ]; then
+    # dry-run: write a stub config so the rest of the script can reference ports
+    cat > "$WARP_DIR/xray.json" <<EOF
+{"log":{"loglevel":"warning"},"inbounds":[{"tag":"wd-warp","listen":"127.0.0.1","port":${WARP_SOCKS_PORT},"protocol":"socks","settings":{"auth":"noauth","udp":false}}],"outbounds":[{"tag":"warp","protocol":"freedom"}]}
+EOF
+    ok "WARP dry-run placeholder written."
+    return 0
+  fi
+
+  # If 40100 is already taken (e.g. x-ui itself hosts wd-warp), do not fight it.
+  if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE '[:.]40100$'; then
+    warn "Port 127.0.0.1:40100 is already in use — not starting warp-socks."
+    warn "پورت ۴۰۱۰۰ مشغول است؛ احتمالاً خود پنل x-ui تست WARP را دارد. از همان استفاده می‌شود."
+    SKIP_WARP_SOCKS=1
+    # still make sure wgcf exists for the watchdog re-register path
+  fi
+
+  local wgcf="$WARP_DIR/wgcf"
+  if [ ! -x "$wgcf" ]; then
+    log "Downloading wgcf... / در حال دانلود wgcf..."
+    local ver url
+    ver=$(github_latest_tag ViRb3/wgcf)
+    ver=${ver#v}
+    ver=${ver:-2.3.1}
+    url="https://github.com/ViRb3/wgcf/releases/download/v${ver}/wgcf_${ver}_linux_amd64"
+    download "$url" "$wgcf" || die "Failed to download wgcf."
+    chmod 755 "$wgcf"
+    is_elf "$wgcf" || die "wgcf is not a valid ELF file."
+  fi
+
+  if [ ! -f "$WARP_DIR/wgcf-account.toml" ]; then
+    log "Registering a free WARP account (wgcf)... / در حال ساخت اکانت رایگان WARP..."
+    (
+      cd "$WARP_DIR"
+      ./wgcf register --accept-tos
+      ./wgcf generate
+    ) || die "wgcf register/generate failed."
+    chmod 600 "$WARP_DIR"/wgcf-account.toml "$WARP_DIR"/wgcf-profile.conf 2>/dev/null || true
+    ok "WARP account created under $WARP_DIR"
+  else
+    if [ ! -f "$WARP_DIR/wgcf-profile.conf" ]; then
+      (cd "$WARP_DIR" && ./wgcf generate) || die "wgcf generate failed."
+    fi
+    ok "Reusing existing WARP account in $WARP_DIR"
+  fi
+
+  # Fetch client_id (reserved) from the Cloudflare API — needed by xray-core.
+  local id tok
+  id=$(grep device_id "$WARP_DIR/wgcf-account.toml" | cut -d"'" -f2 || true)
+  tok=$(grep access_token "$WARP_DIR/wgcf-account.toml" | cut -d"'" -f2 || true)
+  if [ -n "$id" ] && [ -n "$tok" ]; then
+    curl -fsS -m 20 -H "Authorization: Bearer $tok" -H 'CF-Client-Version: a-6.30-3596' \
+      "https://api.cloudflareclient.com/v0a4005/reg/$id" > "$WARP_DIR/reg.json" || true
+    chmod 600 "$WARP_DIR/reg.json" 2>/dev/null || true
+  fi
+
+  # xray-core (kept under /root/warp so it never clashes with x-ui's own binary)
+  if [ ! -x "$WARP_DIR/xray" ]; then
+    log "Downloading Xray-core for the local WARP SOCKS... / در حال دانلود Xray برای پورت WARP..."
+    local zip=$WARP_DIR/xray.zip
+    download "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip" "$zip" \
+      || die "Failed to download Xray-core."
+    unzip -o -q "$zip" xray -d "$WARP_DIR"
+    rm -f "$zip"
+    chmod 755 "$WARP_DIR/xray"
+    is_elf "$WARP_DIR/xray" || die "Xray-core is not a valid ELF file."
+  fi
+
+  python3 - "$WARP_DIR" "$WARP_SOCKS_PORT" <<'PY'
+import json, os, re, sys, base64
+d = sys.argv[1]
+port = int(sys.argv[2])
+prof = open(os.path.join(d, "wgcf-profile.conf")).read()
+priv = re.search(r"PrivateKey = (\S+)", prof).group(1)
+pub  = re.search(r"PublicKey = (\S+)", prof).group(1)
+addr = [a.strip() for a in re.search(r"Address = (.+)", prof).group(1).split(",")]
+reserved = []
+regp = os.path.join(d, "reg.json")
+if os.path.isfile(regp):
+    try:
+        r = json.load(open(regp))
+        reserved = list(base64.b64decode(r["config"]["client_id"]))
+    except Exception:
+        reserved = []
+cfg = {
+  "log": {"loglevel": "warning"},
+  "inbounds": [{
+    "tag": "wd-warp",
+    "listen": "127.0.0.1",
+    "port": port,
+    "protocol": "socks",
+    "settings": {"auth": "noauth", "udp": False}
+  }],
+  "outbounds": [{
+    "tag": "warp",
+    "protocol": "wireguard",
+    "settings": {
+      "secretKey": priv,
+      "address": addr,
+      "mtu": 1280,
+      "reserved": reserved,
+      "domainStrategy": "ForceIPv4",
+      "noKernelTun": True,
+      "peers": [{
+        "publicKey": pub,
+        "endpoint": "162.159.192.1:2408",
+        "allowedIPs": ["0.0.0.0/0", "::/0"],
+        "keepAlive": 25
+      }]
+    }
+  }]
+}
+json.dump(cfg, open(os.path.join(d, "xray.json"), "w"), indent=2)
+os.chmod(os.path.join(d, "xray.json"), 0o600)
+print("warp xray.json written")
+PY
+
+  cat > "$UNIT_DIR/warp-socks.service" <<UNIT
+[Unit]
+Description=Local SOCKS inbound for Cloudflare WARP
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/root/warp
+ExecStart=/root/warp/xray run -c /root/warp/xray.json
+Restart=always
+RestartSec=5
+MemoryMax=80M
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+  if [ "${SKIP_WARP_SOCKS:-0}" != 1 ] && is_systemd; then
+    systemctl daemon-reload
+    systemctl enable --now warp-socks.service >/dev/null
+    ok "WARP local SOCKS is listening on 127.0.0.1:${WARP_SOCKS_PORT}"
+  else
+    ok "WARP account is ready (warp-socks not started; port already in use or skipped)."
+  fi
+}
+
+
+# ---------------------------------------------------------------------------
+# Auto IP-change watchdog (current fixed logic: no extra post-repair restart)
+# ---------------------------------------------------------------------------
+install_watchdog() {
+  mkdir -p "$(dirname "$WATCHDOG")" "$UNIT_DIR" "$(dirname "$LOGROTATE_FILE")" \
+           "${PREFIX}/var/lib/loc-watchdog" "${PREFIX}/var/log"
+  # The watchdog is installed as a standalone script so the user can also run
+  #   loc-watchdog.sh pick de
+  cat > "$WATCHDOG" <<'WATCHDOG'
+#!/bin/bash
+# Location watchdog for Psiphon exits + WARP
+# Installed by psiphon-multiloc-installer.sh
+# Runs from loc-watchdog.timer. Log: /var/log/loc-watchdog.log (local time)
+set -u
+LOG=/var/log/loc-watchdog.log
+ST=/var/lib/loc-watchdog; mkdir -p "$ST"
+LOCFILE=/etc/psiphon-multiloc/locations.conf
+# name:socksport:country:goodMbps (below goodMbps for 3 speed checks -> re-pick a faster server)
+LOCS=""
+if [ -f "$LOCFILE" ]; then
+  while read -r n p _h cc gm _rest; do
+    case "${n:-}" in ''|\#*) continue ;; esac
+    LOCS="${LOCS}${n}:${p}:${cc}:${gm} "
+  done < "$LOCFILE"
+fi
+WARP_PORT=40100
+MIN_BPS=${MIN_BPS:-375000}        # 3 Mbps: below this = "slow" (counts as failure)
+SPEED_EVERY=3                      # speed test every Nth run (~9 min); connectivity every run
+FAILS_TO_HEAL=2
+COOLDOWN=360                       # min seconds between heals of one location (slowness only)
+MAX_HEALS_HOUR=6
+ATTEMPTS=3
+URL204=https://www.gstatic.com/generate_204
+DL='https://speed.cloudflare.com/__down?bytes=2000000'
+ENDPOINTS="162.159.192.1:2408 162.159.195.1:2408 188.114.96.1:2408 162.159.192.1:4500"
+WARP_CFG=/root/warp/xray.json
+WARP_WGCF=/root/warp/wgcf
+XUI_DB=/etc/x-ui/x-ui.db
+
+log(){ echo "$(date '+%F %T %Z') $*" >> "$LOG"; }
+get(){ cat "$ST/$1" 2>/dev/null || echo "${2:-0}"; }
+put(){ echo "$2" > "$ST/$1"; }
+now=$(date +%s)
+
+exec 9>/run/loc-watchdog.lock; flock -n 9 || exit 0
+# never interfere with acme.sh renewal (it may stop x-ui to free port 80) or a manual stop
+if systemctl cat x-ui.service >/dev/null 2>&1; then
+  systemctl is-active -q x-ui || { log "skip: x-ui not active"; exit 0; }
+fi
+pgrep -f acme.sh >/dev/null && { log "skip: acme.sh running"; exit 0; }
+
+run=$(( $(get runcount) + 1 )); put runcount $run
+dospeed=$(( run % SPEED_EVERY == 0 ))
+
+probe(){ # port -> prints "ok|fail|slow <bps>"
+  local p=$1 c s
+  c=$(curl -s -m 8 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:$p $URL204)
+  [ "$c" = 204 ] || c=$(curl -s -m 8 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:$p $URL204)
+  [ "$c" = 204 ] || { echo "fail 0"; return; }
+  if [ "${2:-0}" = 1 ]; then
+    s=$(curl -s -m 20 -o /dev/null -w '%{speed_download}' --socks5-hostname 127.0.0.1:$p "$DL"); s=${s%.*}
+    [ "${s:-0}" -lt $MIN_BPS ] && { echo "slow $s"; return; }
+    echo "ok $s"; return
+  fi
+  echo "ok -"
+}
+exitinfo(){ curl -s -m 10 --socks5-hostname 127.0.0.1:$1 'http://ip-api.com/line/?fields=countryCode,query' | tr '\n' ' '; }
+mbps(){ awk -v b=${1:-0} 'BEGIN{printf "%.1f", b*8/1e6}'; }
+
+allow_heal(){ # name [hard]  -- hard outages (no connectivity) skip the cooldown, hourly cap still applies
+  local n=$1 hard=${2:-} last hist
+  last=$(get "lastheal_$n"); [ -z "$hard" ] && [ "$(get healfail_$n)" = 0 ] && [ $((now-last)) -lt $COOLDOWN ] && { log "$n: heal skipped (cooldown)"; return 1; }
+  hist=$(awk -v t=$((now-3600)) '$1>t' "$ST/heals_$n" 2>/dev/null | wc -l)
+  [ "$hist" -ge $MAX_HEALS_HOUR ] && { log "$n: heal skipped (max $MAX_HEALS_HOUR/hour reached)"; return 1; }
+  echo $now >> "$ST/heals_$n"; tail -n 50 "$ST/heals_$n" > "$ST/heals_$n.t" && mv "$ST/heals_$n.t" "$ST/heals_$n"
+  put "lastheal_$n" $now; return 0
+}
+
+heal_psi(){ # name port CC reason goodBps
+  # Each attempt: stop, wipe the cached server data, start fresh, verify country + speed.
+  # The instance is never restarted again after a good attempt (restarting with the cached
+  # datastore could leave some countries, e.g. IT, unable to reconnect).
+  local GOOD_BPS=$5 n=$1 p=$2 cc=$3 why=$4 d=/opt/psiphon/$1 ds=/opt/psiphon/$1/ca.psiphon.PsiphonTunnel.tunnel-core/datastore
+  local old i ok info got s t done=0
+  old=$(exitinfo $p); log "$n: HEAL start ($why) old exit: ${old:-unreachable}"
+  for i in $(seq 1 $ATTEMPTS); do
+    systemctl stop psiphon@$n; rm -rf "$ds"; systemctl start psiphon@$n
+    ok=0; for t in $(seq 1 18); do sleep 5
+      [ "$(curl -s -m 6 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:$p $URL204)" = 204 ] && { ok=1; break; }; done
+    [ $ok = 1 ] || { log "$n: attempt $i: no tunnel after 90s"; continue; }
+    info=$(exitinfo $p); got=${info%% *}
+    [ "$got" = "$cc" ] || { log "$n: attempt $i: wrong country '$info'"; continue; }
+    s=$(curl -s -m 20 -o /dev/null -w '%{speed_download}' --socks5-hostname 127.0.0.1:$p "$DL"); s=${s%.*}; s=${s:-0}
+    log "$n: attempt $i: exit $info speed $(mbps $s) Mbps"
+    if [ "$s" -ge $GOOD_BPS ] || { [ $i = $ATTEMPTS ] && [ "$s" -ge $MIN_BPS ]; }; then done=1; break; fi
+  done
+  # stability check: the tunnel must still work 20s later
+  if [ $done = 1 ]; then sleep 20
+    if [ "$(curl -s -m 8 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:$p $URL204)" = 204 ]; then
+      info=$(exitinfo $p); log "$n: HEAL done, exit now: ${info:-?}"; put "fails_$n" 0; put "slow_$n" 0; put "healfail_$n" 0
+    else done=0; fi
+  fi
+  if [ $done = 0 ]; then
+    log "$n: HEAL FAILED (no stable working server in $ATTEMPTS tries); retrying next run"
+    put "healfail_$n" 1; put "lastheal_$n" 0
+  fi
+  chown -R psiphon:psiphon $d
+}
+
+if [ "${1:-}" = pick ]; then  # manual: loc-watchdog.sh pick <name>  -> re-pick best server now
+  for e in $LOCS; do IFS=: read n p cc gm <<< "$e"; [ "$n" = "$2" ] && { now=$(date +%s); heal_psi $n $p $cc "manual pick" $((gm*125000*3)); exit 0; }; done
+  echo "unknown location (use lowercase country code, e.g. de nl us)"; exit 1; fi
+for e in $LOCS; do
+  IFS=: read n p cc gm <<< "$e"; GOOD_BPS=$((gm*125000))
+  read r s <<< "$(probe $p $dospeed)"
+  if [ "$r" = ok ]; then
+    put "fails_$n" 0
+    if [ "$s" != "-" ]; then
+      if [ "$s" -lt $GOOD_BPS ]; then k=$(( $(get slow_$n) + 1 )); put "slow_$n" $k; log "$n: ok but only $(mbps $s) Mbps (low #$k)"
+        [ $k -ge 3 ] && allow_heal $n && heal_psi $n $p $cc "throughput $(mbps $s) Mbps < $gm for 3 checks" $GOOD_BPS
+      else put "slow_$n" 0; fi
+    fi
+  else
+    f=$(( $(get fails_$n) + 1 )); put "fails_$n" $f
+    log "$n: $r (#$f) ${s:+$(mbps $s) Mbps}"
+    hard=""; [ "$r" = fail ] && hard=hard
+    [ $f -ge $FAILS_TO_HEAL ] && allow_heal $n $hard && heal_psi $n $p $cc "$r x$f" $GOOD_BPS
+  fi
+done
+
+# ---- WARP (local socks 127.0.0.1:40100) ----
+# Preferred: warp-socks.service (standalone xray WireGuard). Fallback: x-ui warp outbound.
+has_warp_socks(){ systemctl cat warp-socks.service >/dev/null 2>&1 && systemctl is-enabled --quiet warp-socks.service; }
+has_xui_db(){ [ -f "$XUI_DB" ]; }
+warp_ok(){ [ "$(curl -s -m 8 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:$WARP_PORT $URL204)" = 204 ]; }
+warp_restart_local(){ systemctl restart warp-socks; sleep 10; }
+xui_restart(){ systemctl restart x-ui; sleep 10; }
+
+set_warp_local(){ # endpoint [newprofile]
+python3 - "$@" <<'PY'
+import json,sys,re,base64,os
+cfg="/root/warp/xray.json"
+if not os.path.isfile(cfg):
+    sys.exit(1)
+d=json.load(open(cfg)); w=[o for o in d['outbounds'] if o.get('tag')=='warp'][0]; st=w['settings']
+st['peers'][0]['endpoint']=sys.argv[1]
+if len(sys.argv)>2:
+    p=open(sys.argv[2]+'/wgcf-profile.conf').read(); r=json.load(open(sys.argv[2]+'/reg.json'))
+    st['secretKey']=re.search(r'PrivateKey = (\S+)',p).group(1)
+    st['peers'][0]['publicKey']=re.search(r'PublicKey = (\S+)',p).group(1)
+    st['address']=[a.strip() for a in re.search(r'Address = (.+)',p).group(1).split(',')]
+    st['reserved']=list(base64.b64decode(r['config']['client_id']))
+json.dump(d, open(cfg,'w'), indent=2)
+PY
+}
+tpl_set_warp(){ # endpoint [newprofile]  -- writes into x-ui's xrayTemplateConfig (legacy path)
+python3 - "$@" <<'PY'
+import sqlite3,json,sys,re,os
+dbpath='/etc/x-ui/x-ui.db'
+if not os.path.isfile(dbpath):
+    sys.exit(1)
+db=sqlite3.connect(dbpath)
+row=db.execute("select value from settings where key='xrayTemplateConfig'").fetchone()
+if not row:
+    sys.exit(1)
+d=json.loads(row[0]); wars=[o for o in d['outbounds'] if o.get('tag')=='warp']
+if not wars:
+    sys.exit(1)
+w=wars[0]; st=w['settings']
+# only mutate a native wireguard outbound; a socks-to-40100 outbound is owned by warp-socks
+if w.get('protocol')!='wireguard':
+    sys.exit(0)
+st['peers'][0]['endpoint']=sys.argv[1]
+if len(sys.argv)>2:
+    p=open(sys.argv[2]+'/wgcf-profile.conf').read(); r=json.load(open(sys.argv[2]+'/reg.json'))
+    import base64
+    st['secretKey']=re.search(r'PrivateKey = (\S+)',p).group(1)
+    st['peers'][0]['publicKey']=re.search(r'PublicKey = (\S+)',p).group(1)
+    st['address']=[a.strip() for a in re.search(r'Address = (.+)',p).group(1).split(',')]
+    st['reserved']=list(base64.b64decode(r['config']['client_id']))
+db.execute("update settings set value=? where key='xrayTemplateConfig'",(json.dumps(d,indent=2),)); db.commit()
+PY
+}
+warp_rereg(){
+  local D=/root/warp/acct-$(date +%Y%m%d%H%M); mkdir -p $D && cd $D || return 1
+  local BIN=/root/warp/wgcf
+  [ -x "$BIN" ] || return 1
+  "$BIN" register --accept-tos >/dev/null 2>&1 && "$BIN" generate >/dev/null 2>&1 || { log "warp: wgcf register failed"; return 1; }
+  local ID TOK; ID=$(grep device_id wgcf-account.toml | cut -d"'" -f2); TOK=$(grep access_token wgcf-account.toml | cut -d"'" -f2)
+  curl -s -m 20 -H "Authorization: Bearer $TOK" -H 'CF-Client-Version: a-6.30-3596' "https://api.cloudflareclient.com/v0a4005/reg/$ID" > reg.json
+  chmod 600 $D/*; echo $D
+}
+
+if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE '[:.]'"$WARP_PORT"'$'; then
+  [ $((run % 20)) = 0 ] && log "warp: nothing listening on 127.0.0.1:$WARP_PORT (skipped)"
+else
+if warp_ok; then put fails_warp 0; put warpstage 0
+  if [ $dospeed = 1 ]; then s=$(curl -s -m 20 -o /dev/null -w '%{speed_download}' --socks5-hostname 127.0.0.1:$WARP_PORT "$DL"); s=${s%.*}
+    [ "${s:-0}" -lt $MIN_BPS ] && log "warp: slow $(mbps $s) Mbps"; fi
+else
+  f=$(( $(get fails_warp) + 1 )); put fails_warp $f; log "warp: fail (#$f)"
+  if [ $f -ge $FAILS_TO_HEAL ] && allow_heal warp hard; then
+    stage=$(get warpstage)
+    if has_warp_socks; then
+      if [ "$stage" -lt 1 ]; then log "warp: HEAL stage1 restart warp-socks"; warp_restart_local
+      elif [ "$stage" -lt 4 ]; then i=$(get warp_ep 0); i=$(( (i+1) % 4 )); put warp_ep $i
+        ep=$(echo $ENDPOINTS | cut -d' ' -f$((i+1))); log "warp: HEAL stage2 switch endpoint -> $ep"
+        set_warp_local $ep; warp_restart_local
+      else D=$(warp_rereg) && { log "warp: HEAL stage3 new WARP account $D"; set_warp_local $(echo $ENDPOINTS | cut -d' ' -f1) $D; warp_restart_local; }
+      fi
+    elif has_xui_db; then
+      if [ "$stage" -lt 1 ]; then log "warp: HEAL stage1 restart x-ui"; xui_restart
+      elif [ "$stage" -lt 4 ]; then i=$(get warp_ep 0); i=$(( (i+1) % 4 )); put warp_ep $i
+        ep=$(echo $ENDPOINTS | cut -d' ' -f$((i+1))); log "warp: HEAL stage2 switch endpoint -> $ep"; tpl_set_warp $ep; xui_restart
+      else D=$(warp_rereg) && { log "warp: HEAL stage3 new WARP account $D"; tpl_set_warp $(echo $ENDPOINTS | cut -d' ' -f1) $D; xui_restart; }
+      fi
+    else
+      log "warp: failing but no warp-socks / x-ui heal path is available"
+    fi
+    put warpstage $(( (stage + 1) % 6 ))
+    if warp_ok; then log "warp: HEAL ok, exit $(exitinfo $WARP_PORT)"; put fails_warp 0; put warpstage 0; else log "warp: still failing after stage $stage"; fi
+  fi
+fi
+fi
+
+[ $((run % 20)) = 0 ] && log "heartbeat: run $run, mem $(free -m | awk '/Mem/{print $3"/"$2" MB used"}')"
+exit 0
+WATCHDOG
+  chmod 755 "$WATCHDOG"
+
+  cat > "$UNIT_DIR/loc-watchdog.service" <<'UNIT'
+[Unit]
+Description=Location watchdog (Psiphon exits + WARP)
+After=network-online.target x-ui.service warp-socks.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/loc-watchdog.sh
+Nice=10
+TimeoutStartSec=900
+UNIT
+
+  cat > "$UNIT_DIR/loc-watchdog.timer" <<'UNIT'
+[Unit]
+Description=Run location watchdog every 3 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=3min
+AccuracySec=20s
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+  cat > "$LOGROTATE_FILE" <<'LR'
+/var/log/loc-watchdog.log {
+    weekly
+    rotate 4
+    size 5M
+    compress
+    missingok
+    notifempty
+    copytruncate
+    create 0640 root root
+}
+LR
+
+  if is_systemd; then
+    systemctl daemon-reload
+    systemctl enable --now loc-watchdog.timer >/dev/null
+  fi
+  ok "Watchdog installed (every 3 min). Log: /var/log/loc-watchdog.log"
+  ok "Manual re-pick:  loc-watchdog.sh pick de"
+}
+
+write_example_outbounds() {
+  mkdir -p "$CONF_DIR"
+  python3 - "$LOCFILE" "$EXAMPLE_JSON" "$WARP_SOCKS_PORT" <<'PY'
+import json, sys, os
+loc, dest, wport = sys.argv[1], sys.argv[2], int(sys.argv[3])
+out = []
+if os.path.isfile(loc):
+    for line in open(loc):
+        line=line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts=line.split()
+        if len(parts) < 4:
+            continue
+        name, socks, _http, cc = parts[0], int(parts[1]), parts[2], parts[3].lower()
+        out.append({
+            "tag": f"psiphon-{cc}",
+            "protocol": "socks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": socks}]}
+        })
+out.append({
+    "tag": "warp",
+    "protocol": "socks",
+    "settings": {"servers": [{"address": "127.0.0.1", "port": wport}]}
+})
+doc = {
+    "_comment": "Paste these outbounds into your xray / 3x-ui template (xrayTemplateConfig) and add a routing rule: inboundTag -> outboundTag. Or run: sudo psiphon-multiloc xui",
+    "outbounds": out
+}
+json.dump(doc, open(dest, "w"), indent=2)
+print(dest)
+PY
+}
+
+# ---------------------------------------------------------------------------
+# Optional 3x-ui automation: inbound + socks outbound + routing rule
+# ---------------------------------------------------------------------------
+xui_present() {
+  [ -f "$XUI_DB" ]
+}
+
+install_self() {
+  if [ -n "$PREFIX" ]; then
+    return 0
+  fi
+  local dest=/usr/local/sbin/psiphon-multiloc
+  # copy the running script so the user can re-run later without keeping the original file
+  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    cp -f "${BASH_SOURCE[0]}" "$dest"
+    chmod 755 "$dest"
+  fi
+}
+
+print_port_table() {
+  log ""
+  log "========== Local backend ports / پورت‌های محلی =========="
+  log "Country            SOCKS (use this in x-ui)    HTTP"
+  if [ -f "$LOCFILE" ]; then
+    while read -r n p h cc _gm _rest; do
+      case "${n:-}" in ''|\#*) continue ;; esac
+      cc=$(normalize_cc "${cc:-$n}")
+      printf '  %-16s  127.0.0.1:%-5s            127.0.0.1:%s\n' "$(label_cc "$cc")" "$p" "$h"
+    done < "$LOCFILE"
+  fi
+  printf '  %-16s  127.0.0.1:%-5s            (WARP)\n' "🌐 WARP" "$WARP_SOCKS_PORT"
+  log "=========================================================="
+  log "Suggested public inbound ports (you choose these in x-ui):"
+  log "  WARP=2053  DE=2083  NL=8443  US=2443  GB=3443  FR=4443"
+  log "  SE=5443    DK=6443  IT=7443  BE=9443  CZ=10443 FI=11443"
+  log "  CH=12443   AT=13443 NO=14443 PL=15443 RO=16443 ES=17443  IE=18443"
+  log "These are only suggestions — use any free port you like."
+  if [ -f "$EXAMPLE_JSON" ]; then
+    log "Sample xray outbounds JSON: $EXAMPLE_JSON"
+  fi
+}
+
+status_cmd() {
+  log "psiphon-multiloc $VERSION"
+  log "RAM available: $(mem_available_mb) MB    installed countries: $(installed_count)"
+  print_port_table
+  if ! is_systemd; then
+    return 0
+  fi
+  log ""
+  log "Services:"
+  if [ -f "$LOCFILE" ]; then
+    while read -r n p h cc _gm _rest; do
+      case "${n:-}" in ''|\#*) continue ;; esac
+      local st="n/a" info=""
+      st=$(systemctl is-active "psiphon@$n" 2>/dev/null || echo unknown)
+      if [ "$st" = active ]; then
+        info=$(curl -s -m 6 --socks5-hostname "127.0.0.1:$p" 'http://ip-api.com/line/?fields=countryCode,query' 2>/dev/null | tr '\n' ' ' || true)
+      fi
+      printf '  psiphon@%-4s  %-8s  socks :%s  exit: %s\n' "$n" "$st" "$p" "${info:-?}"
+    done < "$LOCFILE"
+  fi
+  local wst
+  wst=$(systemctl is-active warp-socks 2>/dev/null || echo absent)
+  printf '  warp-socks     %-8s  socks :%s\n' "$wst" "$WARP_SOCKS_PORT"
+  local t
+  t=$(systemctl is-active loc-watchdog.timer 2>/dev/null || echo absent)
+  printf '  watchdog timer %-8s  log: /var/log/loc-watchdog.log\n' "$t"
+}
+
+probe_backends() {
+  if [ -n "$PREFIX" ]; then
+    return 0
+  fi
+  log "Waiting up to 90s for each Psiphon tunnel (first connect can be slow)..."
+  log "منتظر اتصال اولیه هر لوکیشن (تا ۹۰ ثانیه)..."
+  [ -f "$LOCFILE" ] || return 0
+  while read -r n p h cc _gm _rest; do
+    case "${n:-}" in ''|\#*) continue ;; esac
+    local okc=0 t code info
+    for t in $(seq 1 18); do
+      code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' --socks5-hostname "127.0.0.1:$p" https://www.gstatic.com/generate_204 || true)
+      if [ "$code" = 204 ]; then okc=1; break; fi
+      sleep 5
+    done
+    if [ "$okc" = 1 ]; then
+      info=$(curl -s -m 8 --socks5-hostname "127.0.0.1:$p" 'http://ip-api.com/line/?fields=countryCode,query' | tr '\n' ' ')
+      ok "$n  exit: $info"
+    else
+      warn "$n  no tunnel yet — the watchdog will keep trying. / هنوز وصل نشده؛ واچ‌داگ دوباره تلاش می‌کند."
+    fi
+  done < "$LOCFILE"
+  if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE '[:.]40100$'; then
+    local code
+    code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:40100 https://www.gstatic.com/generate_204 || true)
+    if [ "$code" = 204 ]; then
+      ok "WARP  exit: $(curl -s -m 8 --socks5-hostname 127.0.0.1:40100 'http://ip-api.com/line/?fields=countryCode,query' | tr '\n' ' ')"
+    else
+      warn "WARP SOCKS is up but not passing traffic yet."
+    fi
+  fi
+}
+
+
+xui_list_inbounds() {
+  # printed as: port|remark|protocol|security|tag
+  python3 - "$XUI_DB" <<'PY'
+import json, sqlite3, sys
+db=sys.argv[1]
+con=sqlite3.connect(db)
+con.row_factory=sqlite3.Row
+print("PORT\tREMARK\tPROTOCOL\tSECURITY\tTAG")
+for r in con.execute("select port, remark, protocol, stream_settings, tag from inbounds order by port"):
+    sec="?"
+    try:
+        ss=json.loads(r["stream_settings"] or "{}")
+        sec=ss.get("security") or ss.get("network") or "none"
+        if ss.get("network"):
+            sec=f"{ss.get('network')}/{sec}"
+    except Exception:
+        pass
+    remark=(r["remark"] or "").replace("\t"," ")
+    print(f'{r["port"]}\t{remark}\t{r["protocol"]}\t{sec}\t{r["tag"]}')
+PY
+}
+
+# Writes inbounds + socks outbounds + routing into a 3x-ui database (optional).
+# Safe: caller must already have backed up the DB and stopped x-ui.
+apply_xui_map() {
+  local map=$1 template_port=${2:-}
+  python3 - "$XUI_DB" "$LOCFILE" "$map" "$template_port" "$XUI_PORTS" "$WARP_SOCKS_PORT" <<'PY'
+import json, os, sqlite3, sys, time, uuid, copy
+
+DB, LOCFILE, MAPSTR, TPORT, PORTS_OUT, WARP_PORT = sys.argv[1:7]
+WARP_PORT = int(WARP_PORT)
+NOW = int(time.time() * 1000)
+
+def die(msg):
+    print("[ERROR]", msg, file=sys.stderr)
+    sys.exit(1)
+
+def cols(con, table):
+    return {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+
+def insert(con, table, data):
+    c = cols(con, table)
+    data = {k: v for k, v in data.items() if k in c}
+    keys = list(data)
+    cur = con.execute(
+        f"INSERT INTO {table} ({','.join(keys)}) VALUES ({','.join('?' * len(keys))})",
+        [data[k] for k in keys],
+    )
+    return cur.lastrowid
+
+def jload(s, default=None):
+    if s is None or s == "":
+        return {} if default is None else default
+    if isinstance(s, (dict, list)):
+        return s
+    return json.loads(s)
+
+MINIMAL_TPL = {
+    "api": {
+        "services": ["HandlerService", "LoggerService", "StatsService", "RoutingService"],
+        "tag": "api",
+    },
+    "inbounds": [
+        {
+            "listen": "127.0.0.1",
+            "port": 62789,
+            "protocol": "tunnel",
+            "settings": {"rewriteAddress": "127.0.0.1"},
+            "tag": "api",
+        }
+    ],
+    "log": {"access": "none", "dnsLog": False, "error": "", "loglevel": "warning", "maskAddress": ""},
+    "metrics": {"listen": "127.0.0.1:11111", "tag": "metrics_out"},
+    "outbounds": [
+        {
+            "protocol": "freedom",
+            "settings": {"finalRules": [{"action": "block", "ip": ["geoip:private"]}, {"action": "allow"}]},
+            "tag": "direct",
+        },
+        {"protocol": "blackhole", "settings": {}, "tag": "blocked"},
+    ],
+    "policy": {
+        "levels": {"0": {"statsUserDownlink": True, "statsUserUplink": True}},
+        "system": {
+            "statsInboundDownlink": True,
+            "statsInboundUplink": True,
+            "statsOutboundDownlink": False,
+            "statsOutboundUplink": False,
+        },
+    },
+    "routing": {
+        "domainStrategy": "AsIs",
+        "rules": [
+            {"inboundTag": ["api"], "outboundTag": "api", "type": "field"},
+            {"ip": ["geoip:private"], "outboundTag": "blocked", "type": "field"},
+            {"outboundTag": "blocked", "protocol": ["bittorrent"], "type": "field"},
+        ],
+    },
+    "stats": {},
+}
+
+# locations: name -> {socks, http, cc, good}
+locs = {}
+if os.path.isfile(LOCFILE):
+    for line in open(LOCFILE):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        p = line.split()
+        if len(p) < 4:
+            continue
+        locs[p[3].upper()] = {"name": p[0], "socks": int(p[1]), "http": int(p[2]), "cc": p[3].upper(), "good": p[4] if len(p) > 4 else "8"}
+
+NAMES = {
+    "DE": ("Germany", "🇩🇪"), "NL": ("Netherlands", "🇳🇱"), "US": ("United States", "🇺🇸"),
+    "GB": ("United Kingdom", "🇬🇧"), "FR": ("France", "🇫🇷"), "SE": ("Sweden", "🇸🇪"),
+    "DK": ("Denmark", "🇩🇰"), "IT": ("Italy", "🇮🇹"), "BE": ("Belgium", "🇧🇪"),
+    "CZ": ("Czechia", "🇨🇿"), "FI": ("Finland", "🇫🇮"), "CH": ("Switzerland", "🇨🇭"),
+    "AT": ("Austria", "🇦🇹"), "NO": ("Norway", "🇳🇴"), "PL": ("Poland", "🇵🇱"),
+    "RO": ("Romania", "🇷🇴"), "ES": ("Spain", "🇪🇸"), "IE": ("Ireland", "🇮🇪"),
+    "WARP": ("WARP (Cloudflare)", "🌐"),
+}
+NAME_TO_CC = {}
+for _cc, (en, _f) in NAMES.items():
+    NAME_TO_CC[en.lower()] = _cc
+    NAME_TO_CC[en.lower().split()[0]] = _cc
+NAME_TO_CC.update({
+    "uk": "GB", "usa": "US", "america": "US", "deutschland": "DE", "holland": "NL",
+    "warp": "WARP", "cloudflare": "WARP",
+})
+
+def parse_map(s):
+    out = []
+    for part in s.replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            die(f"Bad map entry '{part}' (expected CC=port, e.g. DE=2083)")
+        k, v = part.split("=", 1)
+        k = k.strip()
+        try:
+            port = int(v.strip())
+        except ValueError:
+            die(f"Bad port in '{part}'")
+        if port < 1 or port > 65535:
+            die(f"Port out of range in '{part}'")
+        cc = k.upper()
+        if cc not in NAMES and cc not in locs and cc != "WARP":
+            alias = NAME_TO_CC.get(k.lower())
+            if alias:
+                cc = alias
+            elif len(cc) == 2 and cc.isalpha():
+                pass
+            else:
+                die(f"Unknown country '{k}'")
+        out.append((cc, port))
+    return out
+
+mapping = parse_map(MAPSTR)
+if not mapping:
+    die("Empty port map.")
+
+if not os.path.isfile(DB):
+    die(f"x-ui database not found: {DB}")
+
+con = sqlite3.connect(DB)
+con.row_factory = sqlite3.Row
+
+# used ports in the panel
+used_ports = {r[0] for r in con.execute("select port from inbounds")}
+# never steal the local backend ports
+if os.path.isfile(LOCFILE):
+    for line in open(LOCFILE):
+        p = line.split()
+        if len(p) >= 3 and p[0][:1] != "#":
+            try:
+                used_ports.add(int(p[1])); used_ports.add(int(p[2]))
+            except ValueError:
+                pass
+used_ports.add(WARP_PORT)
+
+# pick template inbound
+template = None
+rows = list(con.execute("select * from inbounds order by port"))
+if TPORT:
+    for r in rows:
+        if int(r["port"]) == int(TPORT):
+            template = r
+            break
+    if template is None:
+        die(f"Template inbound on port {TPORT} was not found.")
+elif rows:
+    # prefer vless+tls+tcp, then any vless, then first inbound
+    def score(r):
+        try:
+            ss = jload(r["stream_settings"])
+        except Exception:
+            ss = {}
+        s = 0
+        if (r["protocol"] or "") == "vless":
+            s += 4
+        if (ss.get("security") or "none") == "tls":
+            s += 2
+        if (ss.get("network") or "tcp") == "tcp":
+            s += 1
+        return s
+    template = sorted(rows, key=score, reverse=True)[0]
+
+settings_row = con.execute("select id, value from settings where key='xrayTemplateConfig'").fetchone()
+if settings_row and settings_row["value"]:
+    try:
+        tpl = json.loads(settings_row["value"])
+    except Exception:
+        die("xrayTemplateConfig in the database is not valid JSON.")
+else:
+    tpl = copy.deepcopy(MINIMAL_TPL)
+
+tpl.setdefault("outbounds", [])
+tpl.setdefault("routing", {})
+tpl["routing"].setdefault("rules", [])
+tpl["routing"].setdefault("domainStrategy", "AsIs")
+
+def upsert_outbound(tag, port):
+    for o in tpl["outbounds"]:
+        if o.get("tag") == tag:
+            if o.get("protocol") == "socks":
+                o["settings"] = {"servers": [{"address": "127.0.0.1", "port": port}]}
+                return "updated"
+            # do not overwrite a native wireguard (or other) outbound with the same tag
+            print(f"[!] outbound '{tag}' already exists as protocol={o.get('protocol')} — left unchanged")
+            return "kept"
+    tpl["outbounds"].append({
+        "tag": tag,
+        "protocol": "socks",
+        "settings": {"servers": [{"address": "127.0.0.1", "port": port}]},
+    })
+    return "added"
+
+def upsert_route(in_tag, out_tag):
+    rules = tpl["routing"]["rules"]
+    for r in rules:
+        if r.get("type") == "field" and r.get("inboundTag") == [in_tag] and not r.get("network") and not r.get("port"):
+            r["outboundTag"] = out_tag
+            return
+    # insert after the last "system" rule (api / private / bittorrent / psiphon-dns / psiphon-udp)
+    idx = len(rules)
+    for i, r in enumerate(rules):
+        rt = r.get("ruleTag") or ""
+        if r.get("outboundTag") in ("api", "blocked") or rt in ("psiphon-dns", "psiphon-udp", "wd-warp"):
+            idx = i + 1
+    rules.insert(idx, {"type": "field", "inboundTag": [in_tag], "outboundTag": out_tag})
+
+def refresh_udp_rules(psiphon_tags):
+    rules = tpl["routing"]["rules"]
+    def place_after_blocks():
+        idx = 0
+        for i, r in enumerate(rules):
+            if r.get("outboundTag") in ("api", "blocked") or (r.get("ruleTag") == "wd-warp"):
+                idx = i + 1
+        return idx
+    # drop old copies then rewrite with the current tag list
+    tpl["routing"]["rules"] = [r for r in rules if r.get("ruleTag") not in ("psiphon-dns", "psiphon-udp")]
+    rules = tpl["routing"]["rules"]
+    if not psiphon_tags:
+        return
+    i = place_after_blocks()
+    rules.insert(i, {
+        "type": "field", "ruleTag": "psiphon-dns",
+        "inboundTag": list(psiphon_tags), "network": "udp", "port": "53", "outboundTag": "direct",
+    })
+    rules.insert(i + 1, {
+        "type": "field", "ruleTag": "psiphon-udp",
+        "inboundTag": list(psiphon_tags), "network": "udp", "outboundTag": "blocked",
+    })
+
+# clients on the template inbound (to copy)
+tmpl_clients_json = []
+tmpl_client_ids = []  # clients.id
+if template is not None:
+    st = jload(template["settings"])
+    tmpl_clients_json = list(st.get("clients") or [])
+    # also collect clients table rows linked to this inbound
+    if "client_inbounds" in {r[0] for r in con.execute("select name from sqlite_master where type='table'")}:
+        for r in con.execute(
+            "select client_id from client_inbounds where inbound_id=?", (template["id"],)
+        ):
+            tmpl_client_ids.append(r[0])
+if not tmpl_clients_json:
+    # fall back to every enabled client in the clients table
+    if "clients" in {r[0] for r in con.execute("select name from sqlite_master where type='table'")}:
+        for r in con.execute("select * from clients where enable=1"):
+            rd = dict(r)
+            tmpl_clients_json.append({
+                "id": rd.get("uuid") or "",
+                "email": rd.get("email") or "",
+                "enable": True,
+                "expiryTime": rd.get("expiry_time") or 0,
+                "subId": rd.get("sub_id") or "",
+                "comment": rd.get("comment") or "",
+                "limitIp": rd.get("limit_ip") or 0,
+                "password": rd.get("password") or "",
+                "security": rd.get("security") or "",
+                "auth": rd.get("auth") or "",
+                "flow": rd.get("flow") or "",
+                "totalGB": rd.get("total_gb") or 0,
+                "tgId": rd.get("tg_id") or 0,
+                "reset": rd.get("reset") or 0,
+                "resetDay": rd.get("reset_day") or 0,
+                "resetMax": rd.get("reset_max") or 0,
+                "resetWeekday": rd.get("reset_weekday") or 0,
+                "trafficReset": rd.get("traffic_reset") or "never",
+                "trafficResetDay": rd.get("traffic_reset_day") or 1,
+                "created_at": rd.get("created_at") or NOW,
+                "updated_at": NOW,
+            })
+            tmpl_client_ids.append(rd["id"])
+
+# default stream/sniffing if there is no template inbound at all
+if template is not None:
+    proto = template["protocol"] or "vless"
+    stream_s = template["stream_settings"]
+    sniff_s = template["sniffing"]
+    share_strategy = template["share_addr_strategy"] if "share_addr_strategy" in template.keys() else ""
+    share_addr = template["share_addr"] if "share_addr" in template.keys() else ""
+    user_id = template["user_id"] if template["user_id"] is not None else 1
+    print(f"[OK] cloning stream settings from inbound port {template['port']} ({template['remark']})")
+else:
+    proto = "vless"
+    stream_s = json.dumps({"network": "tcp", "security": "none", "tcpSettings": {"acceptProxyProtocol": False, "header": {"type": "none"}}})
+    sniff_s = json.dumps({"enabled": True, "destOverride": ["http", "tls", "quic", "fakedns"], "metadataOnly": False, "routeOnly": False})
+    share_strategy = ""
+    share_addr = ""
+    user_id = 1
+    print("[!] no existing inbound to clone; new inbounds will be VLESS + TCP without TLS")
+    print("    اینباند قالبی پیدا نشد؛ اینباندهای جدید VLESS روی TCP و بدون TLS ساخته می‌شوند.")
+
+# settings JSON for a new inbound (clients copied from the template)
+def make_settings():
+    if proto == "vless":
+        return json.dumps({"clients": copy.deepcopy(tmpl_clients_json), "decryption": "none", "fallbacks": []}, ensure_ascii=False)
+    if proto == "vmess":
+        return json.dumps({"clients": copy.deepcopy(tmpl_clients_json)}, ensure_ascii=False)
+    if proto == "trojan":
+        return json.dumps({"clients": copy.deepcopy(tmpl_clients_json)}, ensure_ascii=False)
+    return json.dumps({"clients": copy.deepcopy(tmpl_clients_json)}, ensure_ascii=False)
+
+max_sort = 0
+try:
+    row = con.execute("select max(sub_sort_index) from inbounds").fetchone()
+    max_sort = int(row[0] or 0)
+except Exception:
+    max_sort = 0
+
+created, skipped = [], []
+psiphon_in_tags = []
+# keep any tags already listed in the psiphon-dns rule
+for r in tpl["routing"]["rules"]:
+    if r.get("ruleTag") == "psiphon-dns":
+        for t in r.get("inboundTag") or []:
+            if t not in psiphon_in_tags:
+                psiphon_in_tags.append(t)
+
+portfile_lines = []
+
+for cc, pub in mapping:
+    if cc == "WARP":
+        out_tag = "warp"
+        socks = WARP_PORT
+        flag, en = "🌐", "WARP (Cloudflare)"
+        remark = f"{flag} {en}"
+        is_psi = False
+    else:
+        if cc not in locs:
+            die(f"{cc} is not an installed Psiphon location. Install it first (psiphon-multiloc add {cc}).")
+        out_tag = f"psiphon-{cc.lower()}"
+        socks = locs[cc]["socks"]
+        en, flag = NAMES.get(cc, (cc, ""))
+        remark = f"{flag} {en}".strip()
+        is_psi = True
+
+    in_tag = f"in-{pub}-tcp"
+    if pub in used_ports:
+        # already an inbound on this port?
+        exist = con.execute("select id, tag, remark from inbounds where port=?", (pub,)).fetchone()
+        if exist:
+            print(f"[!] port {pub} already has inbound id={exist['id']} tag={exist['tag']} — skipped {cc}")
+            skipped.append((cc, pub, "port-in-use"))
+            # still make sure outbound + route exist if the tag already matches
+            upsert_outbound(out_tag, socks)
+            if exist["tag"]:
+                upsert_route(exist["tag"], out_tag)
+                if is_psi and exist["tag"] not in psiphon_in_tags:
+                    psiphon_in_tags.append(exist["tag"])
+            portfile_lines.append(f"{cc.lower()} {pub} {socks} {out_tag} {exist['tag']}")
+            continue
+        else:
+            die(f"Port {pub} is reserved by the local backend (SOCKS/HTTP/WARP). Pick another public port for {cc}.")
+
+    # tag clash
+    clash = con.execute("select id, port from inbounds where tag=?", (in_tag,)).fetchone()
+    if clash:
+        die(f"Inbound tag {in_tag} already exists on port {clash['port']}.")
+
+    upsert_outbound(out_tag, socks)
+
+    max_sort += 1
+    inbound_data = {
+        "user_id": user_id,
+        "up": 0, "down": 0, "total": 0,
+        "remark": remark,
+        "sub_sort_index": max_sort,
+        "exclude_from_sub": 0,
+        "enable": 1,
+        "expiry_time": 0,
+        "traffic_reset": "never",
+        "traffic_reset_day": 1,
+        "last_traffic_reset_time": 0,
+        "listen": "",
+        "port": pub,
+        "protocol": proto,
+        "settings": make_settings(),
+        "stream_settings": stream_s,
+        "tag": in_tag,
+        "sniffing": sniff_s,
+        "share_addr_strategy": share_strategy,
+        "share_addr": share_addr,
+        "disable_flow": 0,
+        "origin_node_guid": "",
+    }
+    new_id = insert(con, "inbounds", inbound_data)
+    used_ports.add(pub)
+    upsert_route(in_tag, out_tag)
+    if is_psi and in_tag not in psiphon_in_tags:
+        psiphon_in_tags.append(in_tag)
+
+    # link clients
+    tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+    if "client_inbounds" in tables:
+        seen = set()
+        for cid in tmpl_client_ids:
+            if cid in seen:
+                continue
+            seen.add(cid)
+            try:
+                insert(con, "client_inbounds", {
+                    "client_id": cid, "inbound_id": new_id, "flow_override": "", "created_at": NOW,
+                })
+            except sqlite3.IntegrityError:
+                pass
+    if "client_traffics" in tables:
+        emails = []
+        for c in tmpl_clients_json:
+            em = c.get("email")
+            if em and em not in emails:
+                emails.append(em)
+        for em in emails:
+            exists = con.execute(
+                "select id from client_traffics where inbound_id=? and email=?", (new_id, em)
+            ).fetchone()
+            if exists:
+                continue
+            # Some 3x-ui versions have UNIQUE(email) globally (one traffic row per
+            # client, not per inbound). Skip if that email is already tracked.
+            if con.execute("select id from client_traffics where email=?", (em,)).fetchone():
+                continue
+            # copy quota/expiry from the same email on the template inbound when possible
+            src = None
+            if template is not None:
+                src = con.execute(
+                    "select * from client_traffics where inbound_id=? and email=?",
+                    (template["id"], em),
+                ).fetchone()
+            data = {
+                "inbound_id": new_id, "enable": 1, "email": em,
+                "up": 0, "down": 0, "expiry_time": 0, "total": 0,
+                "reset": 0, "reset_day": 0, "reset_weekday": 0, "reset_max": 0,
+                "reset_count": 0, "last_online": 0, "last_sub_fetch": 0,
+            }
+            if src:
+                for k in ("enable", "expiry_time", "total", "reset", "reset_day", "reset_weekday", "reset_max"):
+                    if k in src.keys():
+                        data[k] = src[k]
+            try:
+                insert(con, "client_traffics", data)
+            except sqlite3.IntegrityError:
+                pass
+
+    created.append((cc, pub, in_tag, out_tag, socks, remark))
+    portfile_lines.append(f"{cc.lower()} {pub} {socks} {out_tag} {in_tag}")
+    print(f"[OK] {remark}: public :{pub}  ->  {out_tag} 127.0.0.1:{socks}  (inbound {in_tag})")
+
+refresh_udp_rules(psiphon_in_tags)
+
+payload = json.dumps(tpl, indent=2, ensure_ascii=False)
+if settings_row:
+    con.execute("update settings set value=? where key='xrayTemplateConfig'", (payload,))
+else:
+    insert(con, "settings", {"key": "xrayTemplateConfig", "value": payload})
+
+con.commit()
+chk = con.execute("pragma integrity_check").fetchone()[0]
+if chk != "ok":
+    die(f"sqlite integrity_check failed: {chk}")
+con.close()
+
+os.makedirs(os.path.dirname(PORTS_OUT) or ".", exist_ok=True)
+# merge with any previous map
+prev = []
+if os.path.isfile(PORTS_OUT):
+    prev = [ln.rstrip("\n") for ln in open(PORTS_OUT) if ln.strip() and not ln.startswith("#")]
+by_cc = {}
+for ln in prev + portfile_lines:
+    by_cc[ln.split()[0]] = ln
+with open(PORTS_OUT, "w") as f:
+    f.write("# cc  public_port  socks_port  outbound_tag  inbound_tag\n")
+    for ln in by_cc.values():
+        f.write(ln + "\n")
+
+print(f"CREATED {len(created)}  SKIPPED {len(skipped)}")
+PY
+}
+
+run_xui_automation() {
+  local map=$1 template_port=${2:-}
+  if ! xui_present; then
+    warn "3x-ui database not found at $XUI_DB"
+    warn "پنل x-ui پیدا نشد. اول پنل را نصب کنید، بعد این دستور را بزنید:"
+    warn "  sudo psiphon-multiloc xui"
+    return 1
+  fi
+  if [ -z "$map" ]; then
+    die "No port map given."
+  fi
+  log "This will STOP x-ui briefly, back up the database, write inbounds/outbounds/routing, then start x-ui again."
+  log "پنل برای چند ثانیه متوقف می‌شود، از دیتابیس پشتیبان گرفته می‌شود، بعد اینباندها نوشته می‌شوند."
+  if ! confirm "Apply x-ui changes now? / تغییرات پنل اعمال شود؟"; then
+    warn "Skipped x-ui automation."
+    return 1
+  fi
+  mkdir -p "$BACKUP_DIR"
+  local bak
+  bak="$BACKUP_DIR/x-ui-$(date +%Y%m%d-%H%M%S).db"
+  if is_systemd; then
+    systemctl stop x-ui
+  fi
+  cp -a "$XUI_DB" "$bak"
+  ok "Backup: $bak"
+  local rc=0
+  if ! apply_xui_map "$map" "$template_port"; then
+    rc=1
+    warn "x-ui write failed. Restoring backup... / نوشتن ناموفق بود؛ در حال برگرداندن پشتیبان."
+    cp -a "$bak" "$XUI_DB"
+  fi
+  if is_systemd; then
+    systemctl start x-ui
+  fi
+  if [ "$rc" -ne 0 ]; then
+    die "x-ui automation failed. Panel was restored from $bak"
+  fi
+  ok "x-ui updated and restarted. / پنل به‌روز و دوباره راه‌اندازی شد."
+  ok "Backup kept at $bak"
+  return 0
+}
+
+prompt_xui_map() {
+  # Interactive mapper. Sets XUI_MAP_ARG and optionally XUI_TEMPLATE_PORT.
+  if ! xui_present; then
+    warn "x-ui is not installed on this server. Backend-only setup is complete."
+    warn "پنل x-ui روی این سرور نیست. فقط بک‌اند نصب شد."
+    warn "After you install 3x-ui, run:  sudo psiphon-multiloc xui"
+    return 1
+  fi
+  log ""
+  log "---------- Optional 3x-ui automation / اتصال خودکار به پنل ----------"
+  log "The script can create, for each country:"
+  log "  1) a public inbound (same protocol/TLS as a template inbound you pick)"
+  log "  2) a socks outbound to 127.0.0.1:400XX"
+  log "  3) a routing rule: that inbound -> that outbound"
+  log "برای هر کشور اینباند عمومی، خروجی SOCKS و قانون مسیریابی ساخته می‌شود."
+  if ! confirm "Configure x-ui automatically now? / همین حالا پنل به‌صورت خودکار تنظیم شود؟"; then
+    return 1
+  fi
+  log ""
+  log "Existing inbounds / اینباندهای فعلی:"
+  xui_list_inbounds || true
+  log ""
+  if [ -z "$XUI_TEMPLATE_PORT" ]; then
+    if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
+      local tp
+      read -r -p "Template inbound port (Enter = auto-pick VLESS+TLS) / پورت اینباند الگو: " tp || true
+      XUI_TEMPLATE_PORT=${tp:-}
+    fi
+  fi
+  log ""
+  log "Enter the PUBLIC port clients will connect to for each location."
+  log "پورت عمومی هر کشور را وارد کنید (اینتر = مقدار پیشنهادی، 0 یا skip = رد شدن)."
+  local map="" cc pub suggested ans name
+  if [ -f "$LOCFILE" ]; then
+    while read -r n p h cc _gm _rest; do
+      case "${n:-}" in ''|\#*) continue ;; esac
+      cc=$(normalize_cc "${cc:-$n}")
+      suggested=${CC_SUGGESTED[$cc]:-0}
+      if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
+        read -r -p "  $(label_cc "$cc")  [suggested ${suggested}]: " ans || true
+      else
+        ans=""
+      fi
+      case "${ans:-}" in
+        0|skip|n|N|none|"-") continue ;;
+        "") pub=$suggested ;;
+        *) pub=$ans ;;
+      esac
+      if ! echo "$pub" | grep -qE '^[0-9]+$'; then
+        warn "Invalid port '$pub' — skipped $cc."
+        continue
+      fi
+      if [ -n "$map" ]; then map="${map},"; fi
+      map="${map}${cc}=${pub}"
+    done < "$LOCFILE"
+  fi
+  # WARP
+  ans=""
+  if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
+    read -r -p "  🌐 WARP (Cloudflare)  [suggested 2053, 0 to skip]: " ans || true
+  else
+    ans=""
+  fi
+  case "${ans:-}" in
+    0|skip|n|N|none|"-") ;;
+    "") map="${map:+$map,}WARP=2053" ;;
+    *)
+      if echo "$ans" | grep -qE '^[0-9]+$'; then
+        map="${map:+$map,}WARP=${ans}"
+      fi
+      ;;
+  esac
+  if [ -z "$map" ]; then
+    warn "No ports were chosen. / هیچ پورتی انتخاب نشد."
+    return 1
+  fi
+  log "Map / نگاشت: $map"
+  run_xui_automation "$map" "$XUI_TEMPLATE_PORT"
+}
+
+
+usage() {
+  cat <<EOF
+psiphon-multiloc-installer.sh v${VERSION}
+
+Install a Psiphon multi-location backend, a WARP local SOCKS, a 3-minute
+auto-IP watchdog, and (optionally) wire them into an existing 3x-ui panel.
+
+Usage:
+  sudo bash $0                          # interactive menu
+  sudo bash $0 --all --yes              # recommended 11 countries, no prompts
+  sudo bash $0 --countries DE,NL,US --yes --skip-xui
+  sudo bash $0 add CH                   # add one country later
+  sudo bash $0 remove JP
+  sudo bash $0 status
+  sudo bash $0 pick de                  # force the watchdog to re-pick a server
+  sudo bash $0 xui                      # interactive x-ui inbound/outbound/routing
+  sudo bash $0 xui --map 'DE=2083,US=2443,WARP=2053' --template-port 443 --yes
+
+Options:
+  --all                 Select the 11 recommended countries
+  --countries LIST      Comma-separated codes, e.g. DE,NL,US,GB
+  --yes, -y             Do not ask questions (accept defaults)
+  --skip-warp           Do not install WARP
+  --skip-tune           Do not apply sysctl / swap
+  --skip-xui            Do not offer 3x-ui automation
+  --force-ram           Add countries even if free RAM is low
+  --map MAP             For 'xui':  DE=2083,NL=8443,WARP=2053
+  --template-port N     For 'xui': clone TLS/protocol from this inbound port
+  --help, -h            Show this help
+
+Local SOCKS ports are always 127.0.0.1:400XX (see the table at the end).
+The public inbound ports (2083, 2443, ...) are chosen by you in x-ui.
+EOF
+}
+
+parse_args() {
+  COMMAND="install"
+  CMD_ARGS=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all) WANT_ALL=1; shift ;;
+      --countries) WANT_COUNTRIES=${2:-}; shift 2 ;;
+      --countries=*) WANT_COUNTRIES=${1#--countries=}; shift ;;
+      --yes|-y) ASSUME_YES=1; shift ;;
+      --skip-warp) SKIP_WARP=1; shift ;;
+      --skip-tune) SKIP_TUNE=1; shift ;;
+      --skip-xui) SKIP_XUI=1; shift ;;
+      --force-ram) FORCE_RAM=1; shift ;;
+      --map) XUI_MAP_ARG=${2:-}; shift 2 ;;
+      --map=*) XUI_MAP_ARG=${1#--map=}; shift ;;
+      --template-port) XUI_TEMPLATE_PORT=${2:-}; shift 2 ;;
+      --template-port=*) XUI_TEMPLATE_PORT=${1#--template-port=}; shift ;;
+      --help|-h) usage; exit 0 ;;
+      --version) echo "$VERSION"; exit 0 ;;
+      add|remove|status|pick|xui|help|install)
+        COMMAND=$1
+        shift
+        ;;
+      -*) die "Unknown option: $1  (try --help)" ;;
+      *) CMD_ARGS+=("$1"); shift ;;
+    esac
+  done
+}
+
+show_menu() {
+  local i cc
+  log ""
+  log "=========================================================="
+  log "  Psiphon multi-location installer  v${VERSION}"
+  log "  نصب سایفون چندلوکیشن + واچ‌داگ تعویض خودکار آی‌پی"
+  log "=========================================================="
+  log "RAM available / رم آزاد: $(mem_available_mb) MB    (≈${PSI_RAM_MB} MB / country + ${MIN_KEEP_FREE_MB} MB reserve)"
+  log ""
+  log "Recommended / پیشنهادی:"
+  i=1
+  for cc in "${RECOMMENDED[@]}"; do
+    printf '  %2d) %-4s  %s\n' "$i" "$cc" "$(label_cc "$cc")"
+    i=$((i + 1))
+  done
+  log ""
+  log "More / کشورهای بیشتر:"
+  for cc in "${MORE[@]}"; do
+    printf '  %2d) %-4s  %s\n' "$i" "$cc" "$(label_cc "$cc")"
+    i=$((i + 1))
+  done
+  log ""
+  log "Commands / دستورها:"
+  log "  1 3 5      select these numbers / انتخاب با شماره"
+  log "  all        all 11 recommended / هر ۱۱ کشور پیشنهادی"
+  log "  more       all countries in the list / همه کشورهای لیست"
+  log "  DE FR JP   type any country code (including ones not listed)"
+  log "  -US        remove US from the selection / حذف از انتخاب"
+  log "  ram        show free RAM / نمایش رم آزاد"
+  log "  go         start the install / شروع نصب"
+  log "  q          quit / خروج"
+}
+
+# SELECTED holds uppercase country codes, no duplicates, in order.
+SELECTED=()
+
+selected_has() {
+  local c
+  for c in "${SELECTED[@]+"${SELECTED[@]}"}"; do
+    [ "$c" = "$1" ] && return 0
+  done
+  return 1
+}
+
+selected_add() {
+  local cc
+  cc=$(normalize_cc "$1")
+  valid_cc "$cc" || { warn "Invalid code: $1"; return 1; }
+  if selected_has "$cc"; then
+    return 0
+  fi
+  SELECTED+=("$cc")
+}
+
+selected_del() {
+  local cc out=() s
+  cc=$(normalize_cc "$1")
+  for s in "${SELECTED[@]+"${SELECTED[@]}"}"; do
+    [ "$s" = "$cc" ] || out+=("$s")
+  done
+  SELECTED=("${out[@]+"${out[@]}"}")
+}
+
+print_selected() {
+  if [ "${#SELECTED[@]}" -eq 0 ]; then
+    log "Selected / انتخاب‌شده: (none)"
+  else
+    log "Selected / انتخاب‌شده (${#SELECTED[@]}): ${SELECTED[*]}"
+  fi
+}
+
+all_menu_codes() {
+  local c
+  for c in "${RECOMMENDED[@]}" "${MORE[@]}"; do
+    echo "$c"
+  done
+}
+
+handle_menu_token() {
+  local tok=$1 n idx cc
+  case "$tok" in
+    all|ALL)
+      for cc in "${RECOMMENDED[@]}"; do selected_add "$cc"; done
+      ;;
+    more|MORE)
+      for cc in "${RECOMMENDED[@]}" "${MORE[@]}"; do selected_add "$cc"; done
+      ;;
+    ram|RAM)
+      log "RAM available: $(mem_available_mb) MB"
+      ;;
+    go|GO|done|DONE|start|install)
+      return 10
+      ;;
+    q|Q|quit|exit)
+      return 11
+      ;;
+    -*)
+      selected_del "${tok#-}"
+      ;;
+    *)
+      if echo "$tok" | grep -qE '^[0-9]+$'; then
+        n=$tok
+        idx=1
+        for cc in "${RECOMMENDED[@]}" "${MORE[@]}"; do
+          if [ "$idx" = "$n" ]; then selected_add "$cc"; return 0; fi
+          idx=$((idx + 1))
+        done
+        warn "No country with number $n"
+      else
+        selected_add "$tok"
+      fi
+      ;;
+  esac
+  return 0
+}
+
+interactive_select() {
+  if [ "$WANT_ALL" = 1 ]; then
+    local cc
+    for cc in "${RECOMMENDED[@]}"; do selected_add "$cc"; done
+    return 0
+  fi
+  if [ -n "$WANT_COUNTRIES" ]; then
+    local tok
+    IFS=',' read -r -a _cs <<< "$WANT_COUNTRIES"
+    for tok in "${_cs[@]}"; do
+      selected_add "$tok"
+    done
+    return 0
+  fi
+  if [ "$ASSUME_YES" = 1 ]; then
+    local cc
+    for cc in "${RECOMMENDED[@]}"; do selected_add "$cc"; done
+    return 0
+  fi
+  if [ ! -t 0 ]; then
+    die "No TTY. Use --all --yes or --countries DE,NL,US --yes"
+  fi
+  show_menu
+  local line tok rc
+  while true; do
+    print_selected
+    log ""
+    read -r -p "Your choice / انتخاب شما: " line || line="q"
+    # shellcheck disable=SC2086
+    set -- $line
+    if [ $# -eq 0 ]; then
+      continue
+    fi
+    rc=0
+    for tok in "$@"; do
+      handle_menu_token "$tok" || rc=$?
+    done
+    if [ "$rc" = 10 ]; then
+      if [ "${#SELECTED[@]}" -eq 0 ]; then
+        warn "Select at least one country, or type: all"
+        continue
+      fi
+      return 0
+    fi
+    if [ "$rc" = 11 ]; then
+      log "Cancelled."
+      exit 0
+    fi
+  done
+}
+
+do_install() {
+  detect_arch >/dev/null
+  need_root
+  mkdir -p "$CONF_DIR" "$PSI_DIR" "$BACKUP_DIR"
+  apt_install
+  install_tune
+  install_psiphon_binary
+  install_warp
+  local cc added=0
+  for cc in "${SELECTED[@]}"; do
+    if add_country "$cc"; then
+      added=$((added + 1))
+    fi
+  done
+  install_watchdog
+  write_example_outbounds
+  install_self
+  log ""
+  ok "Backend install finished. / نصب بک‌اند تمام شد.  (${added} countries)"
+  print_port_table
+  probe_backends
+  if [ "$SKIP_XUI" != 1 ]; then
+    if [ -n "$XUI_MAP_ARG" ]; then
+      run_xui_automation "$XUI_MAP_ARG" "$XUI_TEMPLATE_PORT" || true
+    else
+      prompt_xui_map || true
+    fi
+  fi
+  log ""
+  log "Useful commands / دستورهای مفید:"
+  log "  sudo psiphon-multiloc status"
+  log "  sudo psiphon-multiloc add CH"
+  log "  sudo loc-watchdog.sh pick de"
+  log "  sudo psiphon-multiloc xui"
+  log "  tail -f /var/log/loc-watchdog.log"
+  log ""
+  log "Logs use the server's local timezone. For Tehran:"
+  log "  sudo timedatectl set-timezone Asia/Tehran"
+}
+
+main() {
+  init_catalog
+  parse_args "$@"
+  case "$COMMAND" in
+    help) usage; exit 0 ;;
+    status)
+      need_root
+      init_catalog
+      # fill catalog ports so labels work for installed extras
+      local cc
+      for cc in $(list_installed_ccs); do ensure_ports_for "$cc"; done
+      status_cmd
+      ;;
+    add)
+      need_root
+      [ "${#CMD_ARGS[@]}" -ge 1 ] || die "Usage: $0 add <CC>   e.g.  $0 add CH"
+      apt_install
+      install_psiphon_binary
+      local a
+      for a in "${CMD_ARGS[@]}"; do add_country "$a"; done
+      write_example_outbounds
+      install_self
+      print_port_table
+      if [ "$SKIP_XUI" != 1 ] && [ -t 0 ] && xui_present; then
+        prompt_xui_map || true
+      fi
+      ;;
+    remove)
+      need_root
+      [ "${#CMD_ARGS[@]}" -ge 1 ] || die "Usage: $0 remove <CC>"
+      local a
+      for a in "${CMD_ARGS[@]}"; do remove_country "$a"; done
+      write_example_outbounds
+      ;;
+    pick)
+      need_root
+      [ "${#CMD_ARGS[@]}" -ge 1 ] || die "Usage: $0 pick <cc>   e.g.  $0 pick de"
+      if [ -x "$WATCHDOG" ]; then
+        "$WATCHDOG" pick "$(cc_lower "${CMD_ARGS[0]}")"
+      elif [ -x /usr/local/sbin/loc-watchdog.sh ]; then
+        /usr/local/sbin/loc-watchdog.sh pick "$(cc_lower "${CMD_ARGS[0]}")"
+      else
+        die "Watchdog is not installed yet."
+      fi
+      ;;
+    xui)
+      need_root
+      if [ -n "$XUI_MAP_ARG" ]; then
+        run_xui_automation "$XUI_MAP_ARG" "$XUI_TEMPLATE_PORT"
+      else
+        ASSUME_YES=${ASSUME_YES:-0}
+        prompt_xui_map
+      fi
+      ;;
+    install)
+      interactive_select
+      do_install
+      ;;
+    *)
+      die "Unknown command: $COMMAND"
+      ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ] || [ -z "${BASH_SOURCE[0]:-}" ]; then
+  main "$@"
+fi
