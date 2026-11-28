@@ -2485,6 +2485,25 @@ ram_confirm() {
 }
 
 menu_install() {
+  if [ "${#SELECTED[@]}" -eq 0 ] && [ -t 0 ]; then
+    # Nothing selected yet: ask which countries first, then install.
+    local pick
+    log ""
+    log "---------- Which countries to install? / کدام کشورها نصب شوند؟ ----------"
+    log ""
+    menu_item 1 "Recommended 11 countries (default) / ۱۱ کشور پیشنهادی"
+    menu_item 2 "All 18 countries / همه ۱۸ کشور"
+    menu_item 3 "Pick countries one by one / انتخاب تک‌تک کشورها"
+    log ""
+    printf '%s' "${C_BOLD}${C_YELLOW}Your choice [1-3] (Enter=1): ${C_RESET}"
+    read -r pick || pick=""
+    case "$(echo "$pick" | tr -d '[:space:]')" in
+      ""|1) select_recommended ;;
+      2) select_all_countries ;;
+      3) menu_add_countries ;;
+      *) warn "Please type 1, 2 or 3. / فقط 1، 2 یا 3 را وارد کن." ;;
+    esac
+  fi
   if [ "${#SELECTED[@]}" -eq 0 ]; then
     warn "No countries selected yet. First choose 4 (all), 5 (pick) or 6 (recommended 11)."
     warn "هنوز کشوری انتخاب نشده؛ اول یکی از گزینه‌های 4، 5 یا 6 را بزن."
