@@ -1997,6 +1997,14 @@ for r in con.execute("select id, port, remark, protocol, stream_settings, tag fr
     tls["settings"] = cs
     ss["security"] = "tls"
     ss["tlsSettings"] = tls
+    # External Proxy: the client link "address" comes from here (not from serverName).
+    # forceTls "same" keeps the inbound's own TLS; port stays the inbound's real port.
+    ss["externalProxy"] = [{
+        "forceTls": "same",
+        "dest": DOMAIN,
+        "port": int(r["port"]),
+        "remark": "",
+    }]
     ss.pop("realitySettings", None)
     con.execute("update inbounds set stream_settings=? where id=?", (json.dumps(ss, ensure_ascii=False), r["id"]))
     updated.append(label)
@@ -2026,7 +2034,7 @@ cdn_enable() {
   log "========== Enable CDN with domain (optional) =========="
   log "==========    فعال‌سازی CDN با دامنه (اختیاری)    =========="
   log ""
-  log "This sets TLS + SNI + ALPN (h2, http/1.1) with your domain on the x-ui inbounds."
+  log "This sets TLS + SNI + ALPN (h2, http/1.1) and the link address (External Proxy) to your domain on the x-ui inbounds."
   log "روی اینباندهای پنل، TLS و SNI دامنه‌ات و ALPN مناسب CDN تنظیم می‌شود."
   log ""
   if [ -z "$domain" ]; then
@@ -2137,6 +2145,10 @@ cdn_enable() {
   printf '  %-22s %s\n' "DB backup:" "$bak"
   log ""
   printf '%s\n' "$out" | grep -E '^\s+\[' || true
+  log ""
+  log "The inbound address (External Proxy) is now set to $domain automatically,"
+  log "so client links use the domain instead of the server IP."
+  log "نشانی اینباند (External Proxy) هم خودکار روی دامنه تنظیم شد؛ لینک کلاینت‌ها به‌جای آی‌پی از دامنه استفاده می‌کنند."
   log ""
   log "Next steps / کارهای بعدی:"
   log "  1) Point the domain's DNS (A record) / CDN (Arvan, Cloudflare) at this server."
