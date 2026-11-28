@@ -73,6 +73,7 @@ SKIP_XUI=0
 FORCE_RAM=0
 WANT_ALL=0
 WANT_REC=0
+WITH_TCP=1
 FORCE_BIN=0
 WANT_COUNTRIES=""
 XUI_MAP_ARG=""
@@ -1213,11 +1214,12 @@ PY
 # Safe: caller must already have backed up the DB and stopped x-ui.
 apply_xui_map() {
   local map=$1 template_port=${2:-}
-  python3 - "$XUI_DB" "$LOCFILE" "$map" "$template_port" "$XUI_PORTS" "$WARP_SOCKS_PORT" <<'PY'
-import json, os, sqlite3, sys, time, uuid, copy
+  python3 - "$XUI_DB" "$LOCFILE" "$map" "$template_port" "$XUI_PORTS" "$WARP_SOCKS_PORT" "$WITH_TCP" <<'PY'
+import json, os, secrets, sqlite3, sys, time, uuid, copy
 
-DB, LOCFILE, MAPSTR, TPORT, PORTS_OUT, WARP_PORT = sys.argv[1:7]
+DB, LOCFILE, MAPSTR, TPORT, PORTS_OUT, WARP_PORT, TCP_MODE = sys.argv[1:8]
 WARP_PORT = int(WARP_PORT)
+WITH_TCP = TCP_MODE == "1"
 NOW = int(time.time() * 1000)
 
 def die(msg):
@@ -1328,11 +1330,14 @@ def parse_map(s):
             die(f"Bad map entry '{part}' (expected CC=port, e.g. DE=2083)")
         k, v = part.split("=", 1)
         k = k.strip()
+        # "DE=2083" (WS port, TCP port picked automatically)  or  "DE=2083:12083"  or  "DE=2083:0" (no TCP)
+        v, _, tv = v.strip().partition(":")
         try:
             port = int(v.strip())
+            tcp_port = int(tv.strip()) if tv.strip() else None
         except ValueError:
             die(f"Bad port in '{part}'")
-        if port < 1 or port > 65535:
+        if port < 1 or port > 65535 or (tcp_port is not None and not 0 <= tcp_port <= 65535):
             die(f"Port out of range in '{part}'")
         cc = k.upper()
         if cc not in NAMES and cc not in locs and cc != "WARP":
@@ -1343,7 +1348,7 @@ def parse_map(s):
                 pass
             else:
                 die(f"Unknown country '{k}'")
-        out.append((cc, port))
+        out.append((cc, port, tcp_port))
     return out
 
 mapping = parse_map(MAPSTR)
@@ -1513,7 +1518,7 @@ if template is not None:
     share_strategy = template["share_addr_strategy"] if "share_addr_strategy" in template.keys() else ""
     share_addr = template["share_addr"] if "share_addr" in template.keys() else ""
     user_id = template["user_id"] if template["user_id"] is not None else 1
-    print(f"[OK] cloning stream settings from inbound port {template['port']} ({template['remark']})")
+    print(f"[OK] cloning TLS/clients from inbound port {template['port']} ({template['remark']}); building WS + TCP inbounds per country")
 else:
     proto = "vless"
     stream_s = json.dumps({"network": "tcp", "security": "none", "tcpSettings": {"acceptProxyProtocol": False, "header": {"type": "none"}}})
@@ -1521,18 +1526,20 @@ else:
     share_strategy = ""
     share_addr = ""
     user_id = 1
-    print("[!] no existing inbound to clone; new inbounds will be VLESS + TCP without TLS")
-    print("    اینباند قالبی پیدا نشد؛ اینباندهای جدید VLESS روی TCP و بدون TLS ساخته می‌شوند.")
+    print("[!] no existing inbound to clone; new inbounds will be VLESS without TLS (one WebSocket + one TCP per country)")
+    print("    اینباند قالبی پیدا نشد؛ اینباندهای جدید VLESS بدون TLS ساخته می‌شوند (برای هر کشور یکی WebSocket و یکی TCP).")
 
 # settings JSON for a new inbound (clients copied from the template)
-def make_settings():
+def make_settings(kind="tcp"):
+    clients = copy.deepcopy(tmpl_clients_json)
+    if kind == "ws":
+        # xtls-rprx-vision (flow) only works on raw TCP; it would break WebSocket
+        for c in clients:
+            if "flow" in c:
+                c["flow"] = ""
     if proto == "vless":
-        return json.dumps({"clients": copy.deepcopy(tmpl_clients_json), "decryption": "none", "fallbacks": []}, ensure_ascii=False)
-    if proto == "vmess":
-        return json.dumps({"clients": copy.deepcopy(tmpl_clients_json)}, ensure_ascii=False)
-    if proto == "trojan":
-        return json.dumps({"clients": copy.deepcopy(tmpl_clients_json)}, ensure_ascii=False)
-    return json.dumps({"clients": copy.deepcopy(tmpl_clients_json)}, ensure_ascii=False)
+        return json.dumps({"clients": clients, "decryption": "none", "fallbacks": []}, ensure_ascii=False)
+    return json.dumps({"clients": clients}, ensure_ascii=False)
 
 max_sort = 0
 try:
@@ -1552,7 +1559,94 @@ for r in tpl["routing"]["rules"]:
 
 portfile_lines = []
 
-for cc, pub in mapping:
+# ---- two inbounds per country: WebSocket (CDN-ready) + plain TCP (direct) ----
+# ports recorded by a previous run (so re-running does not invent new TCP ports)
+prev_ports = {}
+if os.path.isfile(PORTS_OUT):
+    for ln in open(PORTS_OUT):
+        p = ln.split()
+        if p and not ln.startswith("#") and len(p) >= 2 and p[1].isdigit():
+            prev_ports[p[0]] = int(p[1])
+reserved = set(used_ports)
+try:
+    wp = con.execute("select value from settings where key='webPort'").fetchone()
+    if wp and str(wp[0]).isdigit():
+        reserved.add(int(wp[0]))
+except Exception:
+    pass
+for _cc, _p, _t in mapping:
+    reserved.add(_p)
+    if _t:
+        reserved.add(_t)
+
+def next_free(start):
+    p = max(start, 1024)
+    while p in reserved and p < 65535:
+        p += 1
+    reserved.add(p)
+    return p
+
+expanded = []
+for cc, pub, tcp_port in mapping:
+    expanded.append((cc, pub, "ws"))
+    if not WITH_TCP or tcp_port == 0:
+        continue
+    key = f"{cc.lower()}-tcp"
+    if tcp_port:
+        tp = tcp_port
+    elif key in prev_ports:
+        tp = prev_ports[key]
+    else:
+        tp = next_free(pub + 1)
+    expanded.append((cc, tp, "tcp"))
+
+# WebSocket paths must be unique per inbound
+used_paths = set()
+for _r in con.execute("select stream_settings from inbounds"):
+    try:
+        _p = (json.loads(_r[0] or "{}").get("wsSettings") or {}).get("path")
+        if _p:
+            used_paths.add(_p)
+    except Exception:
+        pass
+
+def unique_path(cc):
+    while True:
+        p = "/" + secrets.token_hex(4) + "-" + cc.lower()
+        if p not in used_paths:
+            used_paths.add(p)
+            return p
+
+def build_stream(kind, cc):
+    try:
+        ss = json.loads(stream_s) if isinstance(stream_s, str) and stream_s else {}
+    except Exception:
+        ss = {}
+    sec = ss.get("security") or "none"
+    if sec not in ("tls", "none"):
+        if sec == "reality":
+            print("[!] the template uses Reality, which cannot carry WebSocket; new inbounds use security=none")
+        sec = "none"
+        ss.pop("realitySettings", None)
+    ss["security"] = sec
+    # drop every transport block of the template; keep tls/sockopt
+    for k in list(ss):
+        if k.endswith("Settings") and k not in ("tlsSettings", "sockopt"):
+            ss.pop(k)
+    ss.pop("externalProxy", None)  # the CDN option sets it later, on the WS inbounds only
+    if kind == "ws":
+        ss["network"] = "ws"
+        ss["wsSettings"] = {"acceptProxyProtocol": False, "path": unique_path(cc), "host": "", "headers": {}}
+        if sec == "tls":
+            tls = ss.get("tlsSettings") if isinstance(ss.get("tlsSettings"), dict) else {}
+            tls["alpn"] = ["http/1.1"]   # WS through a CDN needs http/1.1
+            ss["tlsSettings"] = tls
+    else:
+        ss["network"] = "tcp"
+        ss["tcpSettings"] = {"acceptProxyProtocol": False, "header": {"type": "none"}}
+    return json.dumps(ss, ensure_ascii=False)
+
+for cc, pub, kind in expanded:
     if cc == "WARP":
         out_tag = "warp"
         socks = WARP_PORT
@@ -1568,7 +1662,9 @@ for cc, pub in mapping:
         remark = f"{flag} {en}".strip()
         is_psi = True
 
-    in_tag = f"in-{pub}-tcp"
+    in_tag = f"in-{pub}-{kind}"
+    remark = f"{remark} {kind.upper()}"
+    pf_key = cc.lower() if kind == "ws" else f"{cc.lower()}-tcp"
     if pub in used_ports:
         # already an inbound on this port?
         exist = con.execute("select id, tag, remark from inbounds where port=?", (pub,)).fetchone()
@@ -1581,7 +1677,7 @@ for cc, pub in mapping:
                 upsert_route(exist["tag"], out_tag)
                 if is_psi and exist["tag"] not in psiphon_in_tags:
                     psiphon_in_tags.append(exist["tag"])
-            portfile_lines.append(f"{cc.lower()} {pub} {socks} {out_tag} {exist['tag']}")
+            portfile_lines.append(f"{pf_key} {pub} {socks} {out_tag} {exist['tag']}")
             continue
         else:
             die(f"Port {pub} is reserved by the local backend (SOCKS/HTTP/WARP). Pick another public port for {cc}.")
@@ -1608,8 +1704,8 @@ for cc, pub in mapping:
         "listen": "",
         "port": pub,
         "protocol": proto,
-        "settings": make_settings(),
-        "stream_settings": stream_s,
+        "settings": make_settings(kind),
+        "stream_settings": build_stream(kind, cc),
         "tag": in_tag,
         "sniffing": sniff_s,
         "share_addr_strategy": share_strategy,
@@ -1676,7 +1772,7 @@ for cc, pub in mapping:
                 pass
 
     created.append((cc, pub, in_tag, out_tag, socks, remark))
-    portfile_lines.append(f"{cc.lower()} {pub} {socks} {out_tag} {in_tag}")
+    portfile_lines.append(f"{pf_key} {pub} {socks} {out_tag} {in_tag}")
     print(f"[OK] {remark}: public :{pub}  ->  {out_tag} 127.0.0.1:{socks}  (inbound {in_tag})")
 
 refresh_udp_rules(psiphon_in_tags)
@@ -1702,7 +1798,7 @@ by_cc = {}
 for ln in prev + portfile_lines:
     by_cc[ln.split()[0]] = ln
 with open(PORTS_OUT, "w") as f:
-    f.write("# cc  public_port  socks_port  outbound_tag  inbound_tag\n")
+    f.write("# key  public_port  socks_port  outbound_tag  inbound_tag   (key = cc for WS, cc-tcp for TCP)\n")
     for ln in by_cc.values():
         f.write(ln + "\n")
 
@@ -1766,10 +1862,11 @@ prompt_xui_map() {
   log "==========  اتصال خودکار اینباندها به پنل x-ui  =========="
   log ""
   log "For every installed country the script can create:"
-  log "  1) a public inbound   (same protocol/TLS as a template inbound you pick)"
+  log "  1) TWO public inbounds: VLESS + WebSocket (works through a CDN) and VLESS + TCP (direct)"
+  log "     (TLS/certificate/clients are copied from a template inbound you pick)"
   log "  2) a SOCKS outbound   (to 127.0.0.1:400XX)"
-  log "  3) a routing rule     (that inbound -> that outbound)"
-  log "برای هر کشور یک اینباند عمومی، یک خروجی SOCKS و یک قانون مسیریابی ساخته می‌شود."
+  log "  3) routing rules      (each inbound -> that outbound)"
+  log "برای هر کشور دو اینباند ساخته می‌شود: WebSocket (مناسب CDN) و TCP (مستقیم)، به‌علاوه خروجی SOCKS و قانون مسیریابی."
   log ""
   if ! confirm "Configure x-ui automatically now? / همین حالا پنل تنظیم شود؟"; then
     log "Skipped. You can do it later with:  multi xui"
@@ -1801,9 +1898,15 @@ prompt_xui_map() {
   fi
   log "---------- Step 3: public port per country / پورت عمومی هر کشور ----------"
   log ""
-  log "Enter the PUBLIC port clients will connect to for each location."
-  log "پورت عمومی هر کشور را وارد کن (مثال: آلمان 2083). اینتر = خودکار، 0 = رد کردن."
+  log "Enter the PUBLIC WebSocket (WS) port clients will connect to for each location."
+  log "پورت عمومی WebSocket هر کشور را وارد کن (مثال: آلمان 2083). اینتر = خودکار، 0 = رد کردن."
   log ""
+  if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
+    local tans
+    read -r -p "Also create a plain TCP (direct) inbound for each country? [Y/n] (its port is picked automatically = next free port after the WS port): " tans || tans=""
+    case "$tans" in n|N|no|NO|خیر) WITH_TCP=0 ;; *) WITH_TCP=1 ;; esac
+    log ""
+  fi
   local panel_port
   panel_port=$(xui_panel_port)
   local map="" cc pub suggested ans total=0 idx=0
@@ -1815,7 +1918,7 @@ prompt_xui_map() {
       cc=$(normalize_cc "${cc:-$n}")
       suggested=${CC_SUGGESTED[$cc]:-0}
       if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
-        read -r -p "  [${idx}/${total}] Enter public port for $(label_en "$cc")  (example: ${suggested} — Enter=auto, 0=skip): " ans || true
+        read -r -p "  [${idx}/${total}] Enter public WS port for $(label_en "$cc")  (example: ${suggested} — Enter=auto, 0=skip): " ans || true
       else
         ans=""
       fi
@@ -1841,7 +1944,7 @@ prompt_xui_map() {
   if [ -n "$panel_port" ] && [ "$panel_port" = "$wdef" ]; then wdef=2055; fi
   ans=""
   if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
-    read -r -p "  [WARP] Enter public port for 🌐 WARP (Cloudflare)  (example: ${wdef} — Enter=auto, 0=skip): " ans || true
+    read -r -p "  [WARP] Enter public WS port for 🌐 WARP (Cloudflare)  (example: ${wdef} — Enter=auto, 0=skip): " ans || true
   fi
   case "${ans:-}" in
     0|skip|n|N|none|"-") ;;
@@ -1872,6 +1975,7 @@ prompt_xui_map() {
 CDN_CERT=""
 CDN_KEY=""
 CDN_ONLY_CREATED=0
+CDN_PORT=443
 CDN_BACKUP_DIR="${PREFIX}/root/backups"
 
 valid_domain() {
@@ -1939,11 +2043,12 @@ cdn_check_cert_files() {
 
 # Writes TLS settings into x-ui inbounds. Caller backs up the DB and stops x-ui.
 apply_xui_tls() {
-  local domain=$1 cert=$2 key=$3 only_created=$4
-  python3 - "$XUI_DB" "$domain" "$cert" "$key" "$only_created" "$XUI_PORTS" <<'PY'
-import json, os, sqlite3, sys
+  local domain=$1 cert=$2 key=$3 only_created=$4 cdn_port=${5:-443}
+  python3 - "$XUI_DB" "$domain" "$cert" "$key" "$only_created" "$XUI_PORTS" "$cdn_port" <<'PY'
+import json, os, secrets, sqlite3, sys
 
-DB, DOMAIN, CERT, KEY, ONLY_CREATED, PORTS = sys.argv[1:7]
+DB, DOMAIN, CERT, KEY, ONLY_CREATED, PORTS, CDN_PORT = sys.argv[1:8]
+CDN_PORT = int(CDN_PORT)
 wanted_tags = None
 if ONLY_CREATED == "1":
     wanted_tags = set()
@@ -1957,6 +2062,23 @@ TLS_PROTOCOLS = {"vless", "vmess", "trojan", "shadowsocks"}
 con = sqlite3.connect(DB)
 con.row_factory = sqlite3.Row
 updated, skipped = [], []
+used_paths = set()
+for _r in con.execute("select stream_settings from inbounds"):
+    try:
+        _p = (json.loads(_r[0] or "{}").get("wsSettings") or {}).get("path")
+        if _p and _p != "/":
+            used_paths.add(_p)
+    except Exception:
+        pass
+
+def new_path(port):
+    while True:
+        p = "/" + secrets.token_hex(4) + "-" + str(port)
+        if p not in used_paths:
+            used_paths.add(p)
+            return p
+
+ws_count = 0
 for r in con.execute("select id, port, remark, protocol, stream_settings, tag from inbounds order by port").fetchall():
     label = f"{r['port']} {r['remark'] or ''}".strip()
     if wanted_tags is not None and r["tag"] not in wanted_tags:
@@ -1981,7 +2103,9 @@ for r in con.execute("select id, port, remark, protocol, stream_settings, tag fr
     tls.setdefault("disableSystemRoot", False)
     tls.setdefault("enableSessionResumption", False)
     tls["serverName"] = DOMAIN
-    tls["alpn"] = ["h2", "http/1.1"]
+    is_ws = (ss.get("network") or "tcp") == "ws"
+    # WebSocket through a CDN needs http/1.1; plain TCP keeps h2 + http/1.1
+    tls["alpn"] = ["http/1.1"] if is_ws else ["h2", "http/1.1"]
     tls["certificates"] = [{
         "certificateFile": CERT,
         "keyFile": KEY,
@@ -1997,17 +2121,36 @@ for r in con.execute("select id, port, remark, protocol, stream_settings, tag fr
     tls["settings"] = cs
     ss["security"] = "tls"
     ss["tlsSettings"] = tls
-    # External Proxy: the client link "address" comes from here (not from serverName).
-    # forceTls "same" keeps the inbound's own TLS; port stays the inbound's real port.
-    ss["externalProxy"] = [{
-        "forceTls": "same",
-        "dest": DOMAIN,
-        "port": int(r["port"]),
-        "remark": "",
-    }]
     ss.pop("realitySettings", None)
+    kind = "tcp/other: TLS + SNI only"
+    if is_ws:
+        # WebSocket inbound: CDN-ready. Keep its path (generate one if missing), Host = domain.
+        ws = ss.get("wsSettings") if isinstance(ss.get("wsSettings"), dict) else {}
+        ws.setdefault("acceptProxyProtocol", False)
+        if not ws.get("path") or ws.get("path") == "/":
+            ws["path"] = new_path(r["port"])
+        ws["host"] = DOMAIN
+        hdrs = ws.get("headers") if isinstance(ws.get("headers"), dict) else {}
+        hdrs["Host"] = DOMAIN
+        ws["headers"] = hdrs
+        ss["wsSettings"] = ws
+        # External Proxy: the client link address/port. The CDN's public HTTPS port, not the inbound's own port.
+        # forceTls "same" keeps the inbound's own TLS.
+        ss["externalProxy"] = [{
+            "forceTls": "same",
+            "dest": DOMAIN,
+            "port": CDN_PORT,
+            "remark": "",
+        }]
+        ws_count += 1
+        kind = f"ws: path {ws['path']}, Host {DOMAIN}, link port {CDN_PORT}"
+    else:
+        # direct (non-WS) inbound: its link must keep pointing at the server, not at the CDN
+        eps = ss.get("externalProxy")
+        if isinstance(eps, list) and all(isinstance(e, dict) and e.get("dest") == DOMAIN for e in eps):
+            ss.pop("externalProxy", None)
     con.execute("update inbounds set stream_settings=? where id=?", (json.dumps(ss, ensure_ascii=False), r["id"]))
-    updated.append(label)
+    updated.append(f"{label}  [{kind}]")
 con.commit()
 chk = con.execute("pragma integrity_check").fetchone()[0]
 if chk != "ok":
@@ -2015,6 +2158,7 @@ if chk != "ok":
     sys.exit(1)
 con.close()
 print(f"UPDATED {len(updated)}")
+print(f"WSCOUNT {ws_count}")
 for u in updated:
     print(f"  [OK] {u}")
 for s, why in skipped:
@@ -2034,8 +2178,11 @@ cdn_enable() {
   log "========== Enable CDN with domain (optional) =========="
   log "==========    فعال‌سازی CDN با دامنه (اختیاری)    =========="
   log ""
-  log "This sets TLS + SNI + ALPN (h2, http/1.1) and the link address (External Proxy) to your domain on the x-ui inbounds."
-  log "روی اینباندهای پنل، TLS و SNI دامنه‌ات و ALPN مناسب CDN تنظیم می‌شود."
+  log "On the WebSocket inbounds this sets: TLS + SNI + Host = your domain, ALPN http/1.1, a unique WS path,"
+  log "and the link address (External Proxy) = your domain on the CDN port (default 443)."
+  log "Plain TCP inbounds only get TLS + SNI (they stay direct, using the server address)."
+  log "روی اینباندهای WebSocket: TLS، SNI و Host دامنه، ALPN برابر http/1.1، مسیر WS یکتا و نشانی لینک = دامنه روی پورت CDN (پیش‌فرض 443)."
+  log "اینباندهای TCP فقط TLS و SNI می‌گیرند و مستقیم می‌مانند."
   log ""
   if [ -z "$domain" ]; then
     if [ ! -t 0 ]; then die "Usage: multi cdn <domain>"; fi
@@ -2105,11 +2252,22 @@ cdn_enable() {
     read -r -p "Your choice [1-2] (Enter=1): " ans || ans=""
     if [ "${ans:-1}" = 2 ]; then scope=1; else scope=0; fi
   fi
+  local cdn_port=$CDN_PORT
+  if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
+    log ""
+    read -r -p "CDN public port / پورت عمومی CDN (example: 443 — Enter=443): " ans || ans=""
+    cdn_port=${ans:-$CDN_PORT}
+  fi
+  if ! echo "$cdn_port" | grep -qE '^[0-9]+$' || [ "$cdn_port" -lt 1 ] || [ "$cdn_port" -gt 65535 ]; then
+    warn "Invalid CDN port: $cdn_port / پورت CDN نامعتبر است."
+    return 1
+  fi
   log ""
   log "Domain      : $domain"
   log "Certificate : $cert"
   log "Key         : $key"
   log "Scope       : $([ "$scope" = 1 ] && echo 'country inbounds only' || echo 'all inbounds')"
+  log "CDN port    : $cdn_port  (used in the client links of the WebSocket inbounds)"
   log ""
   log "x-ui will be stopped for a few seconds; the database is backed up first."
   log "پنل چند ثانیه متوقف می‌شود و قبلش از دیتابیس پشتیبان گرفته می‌شود."
@@ -2125,7 +2283,7 @@ cdn_enable() {
   cp -a "$XUI_DB" "$bak"
   rm -f "${XUI_DB}-wal" "${XUI_DB}-shm"
   ok "Backup: $bak"
-  out=$(apply_xui_tls "$domain" "$cert" "$key" "$scope") || rc=$?
+  out=$(apply_xui_tls "$domain" "$cert" "$key" "$scope" "$cdn_port") || rc=$?
   if [ "$rc" -ne 0 ]; then
     warn "Writing to x-ui failed; restoring the backup. / نوشتن ناموفق بود؛ پشتیبان برگردانده شد."
     cp -a "$bak" "$XUI_DB"
@@ -2133,28 +2291,30 @@ cdn_enable() {
   if is_systemd; then systemctl start x-ui || true; fi
   [ "$rc" -eq 0 ] || return 1
 
-  local n
+  local n w
   n=$(printf '%s\n' "$out" | awk '/^UPDATED/ {print $2}')
+  w=$(printf '%s\n' "$out" | awk '/^WSCOUNT/ {print $2}')
   log ""
   log "========== CDN settings applied / تنظیمات CDN اعمال شد =========="
   log ""
   printf '  %-22s %s\n' "Domain:" "$domain"
   printf '  %-22s %s\n' "Certificate:" "$cert"
   printf '  %-22s %s\n' "Key:" "$key"
-  printf '  %-22s %s\n' "Inbounds updated:" "${n:-0}"
+  printf '  %-22s %s\n' "Inbounds updated:" "${n:-0}  (WebSocket: ${w:-0})"
+  printf '  %-22s %s\n' "CDN port (links):" "$cdn_port"
   printf '  %-22s %s\n' "DB backup:" "$bak"
   log ""
   printf '%s\n' "$out" | grep -E '^\s+\[' || true
   log ""
-  log "The inbound address (External Proxy) is now set to $domain automatically,"
-  log "so client links use the domain instead of the server IP."
-  log "نشانی اینباند (External Proxy) هم خودکار روی دامنه تنظیم شد؛ لینک کلاینت‌ها به‌جای آی‌پی از دامنه استفاده می‌کنند."
+  log "WebSocket inbounds: address (External Proxy) = $domain, port = $cdn_port, Host = $domain, ALPN http/1.1."
+  log "TCP inbounds keep the server address (direct use)."
+  log "اینباندهای WebSocket: نشانی = $domain، پورت = $cdn_port، Host = $domain و ALPN = http/1.1. اینباندهای TCP مستقیم می‌مانند."
   log ""
   log "Next steps / کارهای بعدی:"
   log "  1) Point the domain's DNS (A record) / CDN (Arvan, Cloudflare) at this server."
   log "     دامنه را در DNS/CDN (آروان یا کلادفلر) به آی‌پی این سرور وصل کن."
-  log "  2) In the client link keep  SNI = Host = $domain  and  ALPN = http/1.1  (for WebSocket through a CDN)."
-  log "     در لینک کلاینت: SNI و Host هر دو $domain و ALPN برابر http/1.1 باشد."
+  log "  2) For the WebSocket links keep  SNI = Host = $domain  and  ALPN = http/1.1  (through a CDN)."
+  log "     در لینک‌های WebSocket: SNI و Host هر دو $domain و ALPN برابر http/1.1 باشد."
   log "  3) Create/copy the client link inside the x-ui panel. Running this again is safe."
   log ""
 }
@@ -2183,10 +2343,12 @@ Non-interactive:
   sudo multi cdn cdn.example.ir                  # optional: TLS + SNI + ALPN for a CDN domain on x-ui inbounds
   sudo multi cdn cdn.example.ir --cert FULLCHAIN --key PRIVKEY --created-only --yes
   sudo multi xui --map 'DE=2083,US=2443,WARP=2054' --template-port 443 --yes
+  #   --map 'DE=2083' = WS on 2083 + TCP on the next free port;  'DE=2083:12083' = explicit TCP port;  'DE=2083:0' = no TCP
 
 Options:
   --all                 Select all 18 countries
   --recommended         Select the 11 recommended countries
+  --no-tcp              For 'xui': create only the WebSocket inbound per country (no plain TCP one)
   --countries LIST      Comma-separated codes, e.g. DE,NL,US,GB
   --yes, -y             Do not ask questions (accept defaults)
   --skip-warp           Do not install WARP
@@ -2197,6 +2359,7 @@ Options:
   --template-port N     For 'xui': clone TLS/protocol from this inbound port
   --cert FILE --key FILE  For 'cdn': existing certificate + key (otherwise acme.sh is offered)
   --created-only        For 'cdn': only inbounds created by this script (default: all)
+  --cdn-port N          For 'cdn': public HTTPS port of the CDN used in client links (default 443)
   --help, -h            Show this help
 
 Local SOCKS ports are always 127.0.0.1:400XX (see the table after install).
@@ -2211,6 +2374,7 @@ parse_args() {
     case "$1" in
       --all) WANT_ALL=1; shift ;;
       --recommended) WANT_REC=1; shift ;;
+      --no-tcp) WITH_TCP=0; shift ;;
       --countries) WANT_COUNTRIES=${2:-}; shift 2 ;;
       --countries=*) WANT_COUNTRIES=${1#--countries=}; shift ;;
       --yes|-y) ASSUME_YES=1; shift ;;
@@ -2223,6 +2387,8 @@ parse_args() {
       --cert) CDN_CERT=${2:-}; shift 2 ;;
       --key) CDN_KEY=${2:-}; shift 2 ;;
       --created-only) CDN_ONLY_CREATED=1; shift ;;
+      --cdn-port) CDN_PORT=${2:-443}; shift 2 ;;
+      --cdn-port=*) CDN_PORT=${1#--cdn-port=}; shift ;;
       --template-port) XUI_TEMPLATE_PORT=${2:-}; shift 2 ;;
       --template-port=*) XUI_TEMPLATE_PORT=${1#--template-port=}; shift ;;
       --help|-h) usage; exit 0 ;;
