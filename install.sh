@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-# psiphon-multiloc-installer.sh
+# VPN Multi-Location  (psiphon-multiloc-installer.sh)
 # Psiphon multi-location backend + auto-IP watchdog + optional 3x-ui wiring
 #
 # نصب سایفون چندلوکیشن، واچ‌داگ تعویض خودکار آی‌پی، بهینه‌سازی سرعت،
@@ -21,22 +21,21 @@
 # Idempotent where possible.  No panel passwords, UUIDs, or domains are bundled.
 #
 # Usage:
-#   sudo bash psiphon-multiloc-installer.sh
-#   sudo bash psiphon-multiloc-installer.sh --all --yes
+#   sudo bash psiphon-multiloc-installer.sh            # interactive numbered menu
+#   sudo bash psiphon-multiloc-installer.sh --all --yes       # all 18 countries
+#   sudo bash psiphon-multiloc-installer.sh --recommended --yes
 #   sudo bash psiphon-multiloc-installer.sh --countries DE,NL,US --yes --skip-xui
 #   sudo bash psiphon-multiloc-installer.sh add CH
 #   sudo bash psiphon-multiloc-installer.sh remove JP
-#   sudo bash psiphon-multiloc-installer.sh status
-#   sudo bash psiphon-multiloc-installer.sh pick de
-#   sudo bash psiphon-multiloc-installer.sh xui
+#   sudo bash psiphon-multiloc-installer.sh status | update | uninstall | pick de | xui
 #   sudo bash psiphon-multiloc-installer.sh xui --map 'DE=2083,US=2443' --template-port 443 --yes
 #
-# After install, the same script is copied to /usr/local/sbin/psiphon-multiloc
-# so you can run:  sudo psiphon-multiloc add SE
+# After install the script is saved as /usr/local/sbin/psiphon-multiloc and the
+# short command  multi  (like x-ui) reopens the menu from anywhere:  multi
 # =============================================================================
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="2.0.0"
 export LANG="${LANG:-C.UTF-8}"
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 
@@ -73,6 +72,8 @@ SKIP_TUNE=0
 SKIP_XUI=0
 FORCE_RAM=0
 WANT_ALL=0
+WANT_REC=0
+FORCE_BIN=0
 WANT_COUNTRIES=""
 XUI_MAP_ARG=""
 XUI_TEMPLATE_PORT=""
@@ -127,7 +128,7 @@ need_root() {
   if [ -n "$PREFIX" ]; then
     return 0
   fi
-  [ "$(id -u)" -eq 0 ] || die "Run as root. / با کاربر ریشه اجرا کنید:  sudo bash $0"
+  [ "$(id -u)" -eq 0 ] || die "Run as root. / با کاربر ریشه اجرا کنید:  sudo multi"
 }
 
 is_systemd() {
@@ -393,17 +394,19 @@ install_psiphon_binary() {
       printf 'dry-run-placeholder\n' > "$dest"
       chmod 755 "$dest"
     fi
-  elif is_elf "$dest"; then
+  elif [ "$FORCE_BIN" != 1 ] && is_elf "$dest"; then
     ok "Psiphon binary already present. / باینری سایفون از قبل موجود است."
   else
     log "Downloading official Psiphon ConsoleClient (x86_64)... / در حال دانلود سایفون..."
     local url='https://github.com/Psiphon-Labs/psiphon-tunnel-core-binaries/raw/master/linux/psiphon-tunnel-core-x86_64'
     local alt='https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/master/linux/psiphon-tunnel-core-x86_64'
-    if ! download "$url" "$dest"; then
-      download "$alt" "$dest" || die "Failed to download psiphon-tunnel-core. Check GitHub access."
+    # download to a temp name first: a running binary cannot be overwritten in place
+    if ! download "$url" "$dest.new"; then
+      download "$alt" "$dest.new" || die "Failed to download psiphon-tunnel-core. Check GitHub access."
     fi
-    chmod 755 "$dest"
-    is_elf "$dest" || die "Downloaded Psiphon binary is not a valid ELF file."
+    chmod 755 "$dest.new"
+    is_elf "$dest.new" || die "Downloaded Psiphon binary is not a valid ELF file."
+    mv -f "$dest.new" "$dest"
     ok "Psiphon binary installed to $dest"
   fi
 
@@ -1014,50 +1017,104 @@ xui_present() {
   [ -f "$XUI_DB" ]
 }
 
+# Where `multi` / `update` fetch the latest script from (override with RAW_URL=...).
+RAW_URL="${RAW_URL:-https://raw.githubusercontent.com/mehrantiz74-a11y/vpn-multi-location/main/install.sh}"
+SELF_BIN="${PREFIX}/usr/local/sbin/psiphon-multiloc"
+MULTI_BIN="${PREFIX}/usr/local/sbin/multi"
+
+hr()  { printf '%s\n' "=========================================="; }
+sep() { printf '%s\n' "------------------------------------------"; }
+
+label_en() {
+  local cc=$1
+  printf '%s %s' "${CC_FLAG[$cc]:-}" "${CC_NAME_EN[$cc]:-$cc}"
+}
+
+# Download the latest script from GitHub into $1 (validated before it replaces anything).
+fetch_self() {
+  local dest=$1 tmp
+  tmp=$(mktemp)
+  if ! curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp" "$RAW_URL"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! bash -n "$tmp" 2>/dev/null || ! head -n 1 "$tmp" | grep -q '^#!/bin/bash'; then
+    rm -f "$tmp"
+    warn "Downloaded script failed validation. / فایل دانلودشده معتبر نبود."
+    return 1
+  fi
+  mkdir -p "$(dirname "$dest")"
+  install -m 755 "$tmp" "$dest"
+  rm -f "$tmp"
+}
+
+# Installs /usr/local/sbin/psiphon-multiloc and the short command `multi`.
 install_self() {
   if [ -n "$PREFIX" ]; then
     return 0
   fi
-  local dest=/usr/local/sbin/psiphon-multiloc
-  # copy the running script so the user can re-run later without keeping the original file
-  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
-    cp -f "${BASH_SOURCE[0]}" "$dest"
-    chmod 755 "$dest"
+  local src="${BASH_SOURCE[0]:-}"
+  if [ -n "$src" ] && [ -f "$src" ] && [ ! -p "$src" ]; then
+    # run from a real file: copy it (unless it already IS the installed copy)
+    if [ "$(readlink -f "$src")" != "$(readlink -f "$SELF_BIN")" ]; then
+      install -m 755 "$src" "$SELF_BIN"
+    fi
+  else
+    # run via  bash <(curl ...)  or  curl | bash : there is no file, so fetch it
+    if ! fetch_self "$SELF_BIN"; then
+      warn "Could not save the script for the 'multi' command (no internet to GitHub?)."
+      warn "نتوانستم اسکریپت را برای دستور multi ذخیره کنم؛ بعداً دوباره اجرا کنید."
+      return 0
+    fi
   fi
+  ln -sf "$SELF_BIN" "$MULTI_BIN"
+  ln -sf "$SELF_BIN" /usr/local/bin/multi 2>/dev/null || true
+  ok "Short command installed: multi   (type it any time to reopen this menu)"
+  ok "دستور کوتاه نصب شد: multi   (هر وقت بنویسی همین منو باز می‌شود)"
 }
 
 print_port_table() {
   log ""
   log "========== Local backend ports / پورت‌های محلی =========="
-  log "Country            SOCKS (use this in x-ui)    HTTP"
+  log ""
+  printf '  %-5s %-16s %-22s %s\n' "CODE" "COUNTRY" "SOCKS (use in x-ui)" "HTTP"
+  printf '  %-5s %-16s %-22s %s\n' "----" "-------" "-------------------" "----"
   if [ -f "$LOCFILE" ]; then
     while read -r n p h cc _gm _rest; do
       case "${n:-}" in ''|\#*) continue ;; esac
       cc=$(normalize_cc "${cc:-$n}")
-      printf '  %-16s  127.0.0.1:%-5s            127.0.0.1:%s\n' "$(label_cc "$cc")" "$p" "$h"
+      printf '  %-5s %-16s %-22s %s\n' "$cc" "${CC_NAME_EN[$cc]:-$cc}" "127.0.0.1:$p" "127.0.0.1:$h"
     done < "$LOCFILE"
   fi
-  printf '  %-16s  127.0.0.1:%-5s            (WARP)\n' "🌐 WARP" "$WARP_SOCKS_PORT"
-  log "=========================================================="
-  log "Suggested public inbound ports (you choose these in x-ui):"
-  log "  WARP=2053  DE=2083  NL=8443  US=2443  GB=3443  FR=4443"
+  printf '  %-5s %-16s %-22s %s\n' "WARP" "Cloudflare" "127.0.0.1:$WARP_SOCKS_PORT" "-"
+  log ""
+  log "Suggested PUBLIC inbound ports (you choose them in x-ui; any free port works):"
+  log "  WARP=2054  DE=2083  NL=8443  US=2443  GB=3443  FR=4443"
   log "  SE=5443    DK=6443  IT=7443  BE=9443  CZ=10443 FI=11443"
   log "  CH=12443   AT=13443 NO=14443 PL=15443 RO=16443 ES=17443  IE=18443"
-  log "These are only suggestions — use any free port you like."
+  log "(2053 is the default x-ui PANEL port, so WARP uses 2054.)"
   if [ -f "$EXAMPLE_JSON" ]; then
+    log ""
     log "Sample xray outbounds JSON: $EXAMPLE_JSON"
   fi
 }
 
 status_cmd() {
-  log "psiphon-multiloc $VERSION"
-  log "RAM available: $(mem_available_mb) MB    installed countries: $(installed_count)"
+  log ""
+  log "========== Status / وضعیت =========="
+  log ""
+  log "  Version            : $VERSION"
+  log "  RAM available      : $(mem_available_mb) MB"
+  log "  Installed countries: $(installed_count)"
   print_port_table
   if ! is_systemd; then
     return 0
   fi
   log ""
-  log "Services:"
+  log "========== Services / سرویس‌ها =========="
+  log ""
+  printf '  %-18s %-10s %-8s %s\n' "SERVICE" "STATE" "SOCKS" "EXIT (country ip)"
+  printf '  %-18s %-10s %-8s %s\n' "-------" "-----" "-----" "-----------------"
   if [ -f "$LOCFILE" ]; then
     while read -r n p h cc _gm _rest; do
       case "${n:-}" in ''|\#*) continue ;; esac
@@ -1066,15 +1123,15 @@ status_cmd() {
       if [ "$st" = active ]; then
         info=$(curl -s -m 6 --socks5-hostname "127.0.0.1:$p" 'http://ip-api.com/line/?fields=countryCode,query' 2>/dev/null | tr '\n' ' ' || true)
       fi
-      printf '  psiphon@%-4s  %-8s  socks :%s  exit: %s\n' "$n" "$st" "$p" "${info:-?}"
+      printf '  %-18s %-10s %-8s %s\n' "psiphon@$n" "$st" "$p" "${info:-?}"
     done < "$LOCFILE"
   fi
-  local wst
+  local wst t
   wst=$(systemctl is-active warp-socks 2>/dev/null || echo absent)
-  printf '  warp-socks     %-8s  socks :%s\n' "$wst" "$WARP_SOCKS_PORT"
-  local t
+  printf '  %-18s %-10s %-8s\n' "warp-socks" "$wst" "$WARP_SOCKS_PORT"
   t=$(systemctl is-active loc-watchdog.timer 2>/dev/null || echo absent)
-  printf '  watchdog timer %-8s  log: /var/log/loc-watchdog.log\n' "$t"
+  printf '  %-18s %-10s %-8s %s\n' "auto-IP watchdog" "$t" "-" "every 3 min, log: /var/log/loc-watchdog.log"
+  log ""
 }
 
 probe_backends() {
@@ -1112,24 +1169,43 @@ probe_backends() {
 
 
 xui_list_inbounds() {
-  # printed as: port|remark|protocol|security|tag
+  # Prints an aligned table. Exit code 3 = the panel has no inbounds yet.
   python3 - "$XUI_DB" <<'PY'
 import json, sqlite3, sys
-db=sys.argv[1]
-con=sqlite3.connect(db)
-con.row_factory=sqlite3.Row
-print("PORT\tREMARK\tPROTOCOL\tSECURITY\tTAG")
+con = sqlite3.connect(sys.argv[1])
+con.row_factory = sqlite3.Row
+rows = []
 for r in con.execute("select port, remark, protocol, stream_settings, tag from inbounds order by port"):
-    sec="?"
+    sec = "?"
     try:
-        ss=json.loads(r["stream_settings"] or "{}")
-        sec=ss.get("security") or ss.get("network") or "none"
-        if ss.get("network"):
-            sec=f"{ss.get('network')}/{sec}"
+        ss = json.loads(r["stream_settings"] or "{}")
+        net = ss.get("network") or "tcp"
+        sec = f"{net}/{ss.get('security') or 'none'}"
     except Exception:
         pass
-    remark=(r["remark"] or "").replace("\t"," ")
-    print(f'{r["port"]}\t{remark}\t{r["protocol"]}\t{sec}\t{r["tag"]}')
+    rows.append((str(r["port"]), (r["remark"] or "-").replace("\t", " "), r["protocol"] or "-", sec, r["tag"] or "-"))
+head = ("PORT", "REMARK", "PROTOCOL", "SECURITY", "TAG")
+if not rows:
+    print("  (no inbounds found in the panel yet)")
+    sys.exit(3)
+w = [max(len(head[i]), *(len(x[i]) for x in rows)) for i in range(5)]
+fmt = "  " + "  ".join("{:<%d}" % n for n in w)
+print(fmt.format(*head))
+print(fmt.format(*("-" * n for n in w)))
+for x in rows:
+    print(fmt.format(*x))
+PY
+}
+
+xui_panel_port() {
+  python3 - "$XUI_DB" <<'PY' 2>/dev/null || true
+import sqlite3, sys
+try:
+    con = sqlite3.connect(sys.argv[1])
+    r = con.execute("select value from settings where key='webPort'").fetchone()
+    print(r[0] if r else "")
+except Exception:
+    print("")
 PY
 }
 
@@ -1681,41 +1757,65 @@ prompt_xui_map() {
   if ! xui_present; then
     warn "x-ui is not installed on this server. Backend-only setup is complete."
     warn "پنل x-ui روی این سرور نیست. فقط بک‌اند نصب شد."
-    warn "After you install 3x-ui, run:  sudo psiphon-multiloc xui"
+    warn "After you install 3x-ui, run:  multi xui"
     return 1
   fi
   log ""
-  log "---------- Optional 3x-ui automation / اتصال خودکار به پنل ----------"
-  log "The script can create, for each country:"
-  log "  1) a public inbound (same protocol/TLS as a template inbound you pick)"
-  log "  2) a socks outbound to 127.0.0.1:400XX"
-  log "  3) a routing rule: that inbound -> that outbound"
-  log "برای هر کشور اینباند عمومی، خروجی SOCKS و قانون مسیریابی ساخته می‌شود."
-  if ! confirm "Configure x-ui automatically now? / همین حالا پنل به‌صورت خودکار تنظیم شود؟"; then
+  log ""
+  log "========== Optional: auto-add inbounds to x-ui =========="
+  log "==========  اتصال خودکار اینباندها به پنل x-ui  =========="
+  log ""
+  log "For every installed country the script can create:"
+  log "  1) a public inbound   (same protocol/TLS as a template inbound you pick)"
+  log "  2) a SOCKS outbound   (to 127.0.0.1:400XX)"
+  log "  3) a routing rule     (that inbound -> that outbound)"
+  log "برای هر کشور یک اینباند عمومی، یک خروجی SOCKS و یک قانون مسیریابی ساخته می‌شود."
+  log ""
+  if ! confirm "Configure x-ui automatically now? / همین حالا پنل تنظیم شود؟"; then
+    log "Skipped. You can do it later with:  multi xui"
     return 1
   fi
   log ""
-  log "Existing inbounds / اینباندهای فعلی:"
-  xui_list_inbounds || true
+  log "---------- Step 1: existing inbounds / اینباندهای فعلی پنل ----------"
   log ""
+  local lrc=0
+  xui_list_inbounds || lrc=$?
+  log ""
+  if [ "$lrc" = 3 ]; then
+    warn "Create ONE inbound in the x-ui panel first (e.g. VLESS + TLS on port 443), then run:  multi xui"
+    warn "اول در پنل x-ui یک اینباند بساز (مثلاً VLESS + TLS روی پورت 443)، بعد دوباره: multi xui"
+    return 1
+  fi
   if [ -z "$XUI_TEMPLATE_PORT" ]; then
     if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
       local tp
-      read -r -p "Template inbound port (Enter = auto-pick VLESS+TLS) / پورت اینباند الگو: " tp || true
+      log "---------- Step 2: template inbound / اینباند الگو ----------"
+      log ""
+      log "Every new inbound is copied from this one (protocol, TLS, certificate, transport)."
+      log "در این مرحله باید از قبل یک اینباند در پنل ساخته باشی؛ پورت آن اینباند را به‌عنوان الگو وارد کن."
+      log ""
+      read -r -p "Template inbound port (example: 443 — Enter=auto-pick VLESS+TLS): " tp || true
       XUI_TEMPLATE_PORT=${tp:-}
+      log ""
     fi
   fi
+  log "---------- Step 3: public port per country / پورت عمومی هر کشور ----------"
   log ""
   log "Enter the PUBLIC port clients will connect to for each location."
-  log "پورت عمومی هر کشور را وارد کنید (اینتر = مقدار پیشنهادی، 0 یا skip = رد شدن)."
-  local map="" cc pub suggested ans name
+  log "پورت عمومی هر کشور را وارد کن (مثال: آلمان 2083). اینتر = خودکار، 0 = رد کردن."
+  log ""
+  local panel_port
+  panel_port=$(xui_panel_port)
+  local map="" cc pub suggested ans total=0 idx=0
   if [ -f "$LOCFILE" ]; then
+    total=$(awk 'NF && $1 !~ /^#/' "$LOCFILE" | wc -l)
     while read -r n p h cc _gm _rest; do
       case "${n:-}" in ''|\#*) continue ;; esac
+      idx=$((idx + 1))
       cc=$(normalize_cc "${cc:-$n}")
       suggested=${CC_SUGGESTED[$cc]:-0}
       if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
-        read -r -p "  $(label_cc "$cc")  [suggested ${suggested}]: " ans || true
+        read -r -p "  [${idx}/${total}] Enter public port for $(label_en "$cc")  (example: ${suggested} — Enter=auto, 0=skip): " ans || true
       else
         ans=""
       fi
@@ -1724,80 +1824,95 @@ prompt_xui_map() {
         "") pub=$suggested ;;
         *) pub=$ans ;;
       esac
-      if ! echo "$pub" | grep -qE '^[0-9]+$'; then
+      if ! echo "$pub" | grep -qE '^[0-9]+$' || [ "$pub" -lt 1 ] || [ "$pub" -gt 65535 ]; then
         warn "Invalid port '$pub' — skipped $cc."
+        continue
+      fi
+      if [ -n "$panel_port" ] && [ "$pub" = "$panel_port" ]; then
+        warn "Port $pub is the x-ui PANEL port — skipped $cc. / این پورت مال خود پنل است؛ رد شد."
         continue
       fi
       if [ -n "$map" ]; then map="${map},"; fi
       map="${map}${cc}=${pub}"
     done < "$LOCFILE"
   fi
-  # WARP
+  # WARP (2053 is the default panel port, so suggest 2054)
+  local wdef=2054
+  if [ -n "$panel_port" ] && [ "$panel_port" = "$wdef" ]; then wdef=2055; fi
   ans=""
   if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
-    read -r -p "  🌐 WARP (Cloudflare)  [suggested 2053, 0 to skip]: " ans || true
-  else
-    ans=""
+    read -r -p "  [WARP] Enter public port for 🌐 WARP (Cloudflare)  (example: ${wdef} — Enter=auto, 0=skip): " ans || true
   fi
   case "${ans:-}" in
     0|skip|n|N|none|"-") ;;
-    "") map="${map:+$map,}WARP=2053" ;;
+    "") map="${map:+$map,}WARP=${wdef}" ;;
     *)
-      if echo "$ans" | grep -qE '^[0-9]+$'; then
+      if echo "$ans" | grep -qE '^[0-9]+$' && [ "$ans" != "$panel_port" ]; then
         map="${map:+$map,}WARP=${ans}"
+      else
+        warn "Invalid or panel port — WARP skipped."
       fi
       ;;
   esac
+  log ""
   if [ -z "$map" ]; then
     warn "No ports were chosen. / هیچ پورتی انتخاب نشد."
     return 1
   fi
-  log "Map / نگاشت: $map"
+  log "Plan / نگاشت:  $map"
+  log ""
   run_xui_automation "$map" "$XUI_TEMPLATE_PORT"
 }
 
 
 usage() {
-  cat <<EOF
-psiphon-multiloc-installer.sh v${VERSION}
+  cat <<EOF2
+VPN Multi-Location  v${VERSION}
 
 Install a Psiphon multi-location backend, a WARP local SOCKS, a 3-minute
 auto-IP watchdog, and (optionally) wire them into an existing 3x-ui panel.
 
-Usage:
-  sudo bash $0                          # interactive menu
-  sudo bash $0 --all --yes              # recommended 11 countries, no prompts
-  sudo bash $0 --countries DE,NL,US --yes --skip-xui
-  sudo bash $0 add CH                   # add one country later
-  sudo bash $0 remove JP
-  sudo bash $0 status
-  sudo bash $0 pick de                  # force the watchdog to re-pick a server
-  sudo bash $0 xui                      # interactive x-ui inbound/outbound/routing
-  sudo bash $0 xui --map 'DE=2083,US=2443,WARP=2053' --template-port 443 --yes
+Interactive menu (recommended):
+  sudo bash <(curl -Ls https://raw.githubusercontent.com/mehrantiz74-a11y/vpn-multi-location/main/install.sh)   # first run
+
+Non-interactive:
+  sudo multi --all --yes                         # all 18 countries, no prompts
+  sudo multi --recommended --yes                 # the 11 recommended countries
+  sudo multi --countries DE,NL,US --yes --skip-xui
+  sudo multi add CH                              # add one country later
+  sudo multi remove JP
+  sudo multi status
+  sudo multi update                              # update binaries + this script
+  sudo multi uninstall --yes                     # remove everything
+  sudo multi pick de                             # force the watchdog to re-pick a server
+  sudo multi xui                                 # auto-add inbounds/outbounds/routes to x-ui
+  sudo multi xui --map 'DE=2083,US=2443,WARP=2054' --template-port 443 --yes
 
 Options:
-  --all                 Select the 11 recommended countries
+  --all                 Select all 18 countries
+  --recommended         Select the 11 recommended countries
   --countries LIST      Comma-separated codes, e.g. DE,NL,US,GB
   --yes, -y             Do not ask questions (accept defaults)
   --skip-warp           Do not install WARP
   --skip-tune           Do not apply sysctl / swap
   --skip-xui            Do not offer 3x-ui automation
   --force-ram           Add countries even if free RAM is low
-  --map MAP             For 'xui':  DE=2083,NL=8443,WARP=2053
+  --map MAP             For 'xui':  DE=2083,NL=8443,WARP=2054
   --template-port N     For 'xui': clone TLS/protocol from this inbound port
   --help, -h            Show this help
 
-Local SOCKS ports are always 127.0.0.1:400XX (see the table at the end).
-The public inbound ports (2083, 2443, ...) are chosen by you in x-ui.
-EOF
+Local SOCKS ports are always 127.0.0.1:400XX (see the table after install).
+The public inbound ports (2083, 2443, ...) are chosen by you.
+EOF2
 }
 
 parse_args() {
-  COMMAND="install"
+  COMMAND="menu"
   CMD_ARGS=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --all) WANT_ALL=1; shift ;;
+      --recommended) WANT_REC=1; shift ;;
       --countries) WANT_COUNTRIES=${2:-}; shift 2 ;;
       --countries=*) WANT_COUNTRIES=${1#--countries=}; shift ;;
       --yes|-y) ASSUME_YES=1; shift ;;
@@ -1811,7 +1926,7 @@ parse_args() {
       --template-port=*) XUI_TEMPLATE_PORT=${1#--template-port=}; shift ;;
       --help|-h) usage; exit 0 ;;
       --version) echo "$VERSION"; exit 0 ;;
-      add|remove|status|pick|xui|help|install)
+      add|remove|status|pick|xui|help|install|menu|update|update-post|uninstall)
         COMMAND=$1
         shift
         ;;
@@ -1819,39 +1934,10 @@ parse_args() {
       *) CMD_ARGS+=("$1"); shift ;;
     esac
   done
-}
-
-show_menu() {
-  local i cc
-  log ""
-  log "=========================================================="
-  log "  Psiphon multi-location installer  v${VERSION}"
-  log "  نصب سایفون چندلوکیشن + واچ‌داگ تعویض خودکار آی‌پی"
-  log "=========================================================="
-  log "RAM available / رم آزاد: $(mem_available_mb) MB    (≈${PSI_RAM_MB} MB / country + ${MIN_KEEP_FREE_MB} MB reserve)"
-  log ""
-  log "Recommended / پیشنهادی:"
-  i=1
-  for cc in "${RECOMMENDED[@]}"; do
-    printf '  %2d) %-4s  %s\n' "$i" "$cc" "$(label_cc "$cc")"
-    i=$((i + 1))
-  done
-  log ""
-  log "More / کشورهای بیشتر:"
-  for cc in "${MORE[@]}"; do
-    printf '  %2d) %-4s  %s\n' "$i" "$cc" "$(label_cc "$cc")"
-    i=$((i + 1))
-  done
-  log ""
-  log "Commands / دستورها:"
-  log "  1 3 5      select these numbers / انتخاب با شماره"
-  log "  all        all 11 recommended / هر ۱۱ کشور پیشنهادی"
-  log "  more       all countries in the list / همه کشورهای لیست"
-  log "  DE FR JP   type any country code (including ones not listed)"
-  log "  -US        remove US from the selection / حذف از انتخاب"
-  log "  ram        show free RAM / نمایش رم آزاد"
-  log "  go         start the install / شروع نصب"
-  log "  q          quit / خروج"
+  # Flags that pick countries mean "install now, no menu".
+  if [ "$COMMAND" = menu ] && { [ "$WANT_ALL" = 1 ] || [ "$WANT_REC" = 1 ] || [ -n "$WANT_COUNTRIES" ] || [ "$ASSUME_YES" = 1 ]; }; then
+    COMMAND="install"
+  fi
 }
 
 # SELECTED holds uppercase country codes, no duplicates, in order.
@@ -1868,7 +1954,7 @@ selected_has() {
 selected_add() {
   local cc
   cc=$(normalize_cc "$1")
-  valid_cc "$cc" || { warn "Invalid code: $1"; return 1; }
+  valid_cc "$cc" || { warn "Invalid code: $1 (use two letters, e.g. DE)"; return 1; }
   if selected_has "$cc"; then
     return 0
   fi
@@ -1892,106 +1978,354 @@ print_selected() {
   fi
 }
 
-all_menu_codes() {
-  local c
-  for c in "${RECOMMENDED[@]}" "${MORE[@]}"; do
-    echo "$c"
-  done
+select_recommended() {
+  local cc
+  SELECTED=()
+  for cc in "${RECOMMENDED[@]}"; do selected_add "$cc"; done
 }
 
-handle_menu_token() {
-  local tok=$1 n idx cc
+select_all_countries() {
+  local cc
+  SELECTED=()
+  for cc in "${RECOMMENDED[@]}" "${MORE[@]}"; do selected_add "$cc"; done
+}
+
+# Non-interactive selection from flags (--all, --recommended, --countries, --yes).
+select_from_flags() {
+  local tok
+  if [ "$WANT_ALL" = 1 ]; then
+    select_all_countries
+  elif [ "$WANT_REC" = 1 ]; then
+    select_recommended
+  elif [ -n "$WANT_COUNTRIES" ]; then
+    IFS=',' read -r -a _cs <<< "$WANT_COUNTRIES"
+    for tok in "${_cs[@]}"; do
+      selected_add "$tok"
+    done
+  elif [ "$ASSUME_YES" = 1 ]; then
+    select_recommended
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Interactive main menu
+# ---------------------------------------------------------------------------
+show_main_menu() {
+  log ""
+  log "========== VPN Multi-Location =========="
+  log " 1) Install"
+  log " 2) Uninstall"
+  log " 3) Update"
+  log " 4) All countries (18)"
+  log " 5) Add one country (show country list, pick one by one)"
+  log " 6) Recommended 11 countries"
+  log " 7) Status"
+  log " 8) Exit"
+  log "========================================"
+  log "Tip: type  xui  to auto-add inbounds to the x-ui panel (optional)."
+  log ""
+}
+
+show_country_list() {
+  local i=1 cc mark
+  log ""
+  log "---------- Country list / لیست کشورها ----------"
+  log ""
+  log "Recommended / پیشنهادی:"
+  for cc in "${RECOMMENDED[@]}"; do
+    mark=""
+    if locfile_has "$cc"; then mark="  [installed]"; fi
+    printf '  %2d) %-3s %-26s%s\n' "$i" "$cc" "$(label_cc "$cc")" "$mark"
+    i=$((i + 1))
+  done
+  log ""
+  log "More / کشورهای بیشتر:"
+  for cc in "${MORE[@]}"; do
+    mark=""
+    if locfile_has "$cc"; then mark="  [installed]"; fi
+    printf '  %2d) %-3s %-26s%s\n' "$i" "$cc" "$(label_cc "$cc")" "$mark"
+    i=$((i + 1))
+  done
+  log ""
+}
+
+# Handles one token typed in "Add one country": number, code, or -CC to remove.
+handle_pick_token() {
+  local tok=$1 idx=1 cc
   case "$tok" in
-    all|ALL)
-      for cc in "${RECOMMENDED[@]}"; do selected_add "$cc"; done
-      ;;
-    more|MORE)
-      for cc in "${RECOMMENDED[@]}" "${MORE[@]}"; do selected_add "$cc"; done
-      ;;
-    ram|RAM)
-      log "RAM available: $(mem_available_mb) MB"
-      ;;
-    go|GO|done|DONE|start|install)
-      return 10
-      ;;
-    q|Q|quit|exit)
-      return 11
-      ;;
-    -*)
-      selected_del "${tok#-}"
-      ;;
+    -*) selected_del "${tok#-}" ;;
+    *[!0-9]*) selected_add "$tok" || true ;;
     *)
-      if echo "$tok" | grep -qE '^[0-9]+$'; then
-        n=$tok
-        idx=1
-        for cc in "${RECOMMENDED[@]}" "${MORE[@]}"; do
-          if [ "$idx" = "$n" ]; then selected_add "$cc"; return 0; fi
-          idx=$((idx + 1))
-        done
-        warn "No country with number $n"
-      else
-        selected_add "$tok"
-      fi
+      for cc in "${RECOMMENDED[@]}" "${MORE[@]}"; do
+        if [ "$idx" = "$tok" ]; then selected_add "$cc"; return 0; fi
+        idx=$((idx + 1))
+      done
+      warn "No country with number $tok"
       ;;
   esac
   return 0
 }
 
-interactive_select() {
-  if [ "$WANT_ALL" = 1 ]; then
-    local cc
-    for cc in "${RECOMMENDED[@]}"; do selected_add "$cc"; done
-    return 0
-  fi
-  if [ -n "$WANT_COUNTRIES" ]; then
-    local tok
-    IFS=',' read -r -a _cs <<< "$WANT_COUNTRIES"
-    for tok in "${_cs[@]}"; do
-      selected_add "$tok"
-    done
-    return 0
-  fi
-  if [ "$ASSUME_YES" = 1 ]; then
-    local cc
-    for cc in "${RECOMMENDED[@]}"; do selected_add "$cc"; done
-    return 0
-  fi
-  if [ ! -t 0 ]; then
-    die "No TTY. Use --all --yes or --countries DE,NL,US --yes"
-  fi
-  show_menu
-  local line tok rc
+menu_add_countries() {
+  show_country_list
+  log "Pick countries one by one. / کشورها را یکی‌یکی انتخاب کن."
+  log "  Type a number or a 2-letter code, e.g.:   3      or   DE      or   1 2 5"
+  log "  Remove one:  -DE        Empty Enter = back to the menu"
+  log "  عدد یا کد دو حرفی کشور را بنویس (مثال: 3 یا DE). اینتر خالی = برگشت به منو."
+  local line tok
   while true; do
-    print_selected
     log ""
-    read -r -p "Your choice / انتخاب شما: " line || line="q"
-    # shellcheck disable=SC2086
-    set -- $line
-    if [ $# -eq 0 ]; then
-      continue
+    print_selected
+    read -r -p "Add country (example: 3 or DE — Enter=back): " line || line=""
+    if [ -z "${line// /}" ]; then
+      break
     fi
-    rc=0
-    for tok in "$@"; do
-      handle_menu_token "$tok" || rc=$?
+    for tok in $line; do
+      handle_pick_token "$tok"
     done
-    if [ "$rc" = 10 ]; then
-      if [ "${#SELECTED[@]}" -eq 0 ]; then
-        warn "Select at least one country, or type: all"
-        continue
-      fi
+  done
+  log ""
+  if [ "${#SELECTED[@]}" -gt 0 ]; then
+    print_selected
+    log "Now choose 1) Install to install them. / حالا گزینه 1 (Install) را بزن."
+  fi
+}
+
+# Shows the RAM estimate for SELECTED and asks to continue. 0 = continue.
+ram_confirm() {
+  local cc new=0 avail need swap
+  for cc in "${SELECTED[@]}"; do
+    locfile_has "$cc" || new=$((new + 1))
+  done
+  avail=$(mem_available_mb)
+  need=$((new * PSI_RAM_MB + MIN_KEEP_FREE_MB))
+  swap=$(awk '/SwapTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+  log ""
+  log "---------- RAM check / بررسی رم ----------"
+  log ""
+  printf '  %-30s %s\n' "Countries to install:" "${#SELECTED[@]}  (${new} new)"
+  printf '  %-30s %s MB\n' "RAM available now:" "$avail"
+  printf '  %-30s %s MB  (~%s MB each + %s MB reserve)\n' "RAM needed (estimate):" "$need" "$PSI_RAM_MB" "$MIN_KEEP_FREE_MB"
+  printf '  %-30s %s MB\n' "Swap:" "$swap"
+  log ""
+  if [ "$avail" -lt "$need" ]; then
+    warn "Free RAM looks LOW for this many countries. Consider fewer countries (menu option 5)."
+    warn "رم آزاد برای این تعداد کشور کم به نظر می‌رسد؛ بهتر است کشورهای کمتری انتخاب کنی."
+    FORCE_RAM=0
+  fi
+  if ! confirm "Continue with the install? / نصب ادامه پیدا کند؟"; then
+    log "Cancelled. / لغو شد."
+    return 1
+  fi
+  # the user has accepted the RAM estimate: don't ask again per country
+  FORCE_RAM=1
+  return 0
+}
+
+menu_install() {
+  if [ "${#SELECTED[@]}" -eq 0 ]; then
+    warn "No countries selected yet. First choose 4 (all), 5 (pick) or 6 (recommended 11)."
+    warn "هنوز کشوری انتخاب نشده؛ اول یکی از گزینه‌های 4، 5 یا 6 را بزن."
+    return 0
+  fi
+  print_selected
+  if ram_confirm; then
+    do_install
+    exit 0
+  fi
+}
+
+menu_uninstall() {
+  local c
+  log ""
+  log "========== Uninstall =========="
+  log " 1) Remove everything"
+  log " 2) Remove a single country"
+  log " 3) Back"
+  log "==============================="
+  read -r -p "Your choice [1-3]: " c || c=3
+  case "$c" in
+    1) uninstall_all ;;
+    2) menu_remove_country ;;
+    *) ;;
+  esac
+}
+
+menu_remove_country() {
+  local ccs=() cc i=1 pick
+  while IFS= read -r cc; do
+    [ -n "$cc" ] && ccs+=("$cc")
+  done < <(list_installed_ccs)
+  if [ "${#ccs[@]}" -eq 0 ]; then
+    warn "No installed countries. / کشوری نصب نشده."
+    return 0
+  fi
+  log ""
+  log "Installed countries / کشورهای نصب‌شده:"
+  log ""
+  for cc in "${ccs[@]}"; do
+    ensure_ports_for "$cc"
+    printf '  %2d) %-3s %s\n' "$i" "$cc" "$(label_en "$cc")"
+    i=$((i + 1))
+  done
+  log ""
+  read -r -p "Remove which one? (example: 2 or DE — Enter=back): " pick || pick=""
+  [ -n "$pick" ] || return 0
+  if echo "$pick" | grep -qE '^[0-9]+$'; then
+    if [ "$pick" -lt 1 ] || [ "$pick" -gt "${#ccs[@]}" ]; then
+      warn "No country with number $pick"
       return 0
     fi
-    if [ "$rc" = 11 ]; then
-      log "Cancelled."
-      exit 0
-    fi
+    pick=${ccs[$((pick - 1))]}
+  fi
+  pick=$(normalize_cc "$pick")
+  if ! locfile_has "$pick"; then
+    warn "$pick is not installed. / این کشور نصب نیست."
+    return 0
+  fi
+  if confirm "Remove $pick? / کشور $pick حذف شود؟"; then
+    remove_country "$pick"
+    write_example_outbounds
+    log "Also delete its inbound/outbound/rule in the x-ui panel if you created them."
+    log "اگر برای این کشور اینباند/خروجی در پنل ساخته‌ای، آن را هم از پنل پاک کن."
+  fi
+}
+
+uninstall_all() {
+  need_root
+  log ""
+  warn "This removes ALL countries, the WARP service and the auto-IP watchdog."
+  warn "همه‌ی کشورها، WARP و ربات تعویض خودکار آی‌پی حذف می‌شود."
+  if ! confirm "Remove everything? / همه چیز حذف شود؟"; then
+    log "Cancelled. / لغو شد."
+    return 0
+  fi
+  local cc
+  for cc in $(list_installed_ccs); do
+    stop_psiphon_unit "$cc"
   done
+  if is_systemd; then
+    systemctl disable --now loc-watchdog.timer >/dev/null 2>&1 || true
+    systemctl stop loc-watchdog.service >/dev/null 2>&1 || true
+    systemctl disable --now warp-socks.service >/dev/null 2>&1 || true
+  fi
+  rm -f "$UNIT_DIR/psiphon@.service" "$UNIT_DIR/warp-socks.service" \
+        "$UNIT_DIR/loc-watchdog.service" "$UNIT_DIR/loc-watchdog.timer" \
+        "$WATCHDOG" "$LOGROTATE_FILE"
+  rm -rf "${PSI_DIR:?}" "${CONF_DIR:?}"
+  if [ -d "$WARP_DIR" ]; then
+    if [ "$ASSUME_YES" = 1 ] || confirm "Also delete the WARP account files in $WARP_DIR? / فایل‌های اکانت WARP هم پاک شود؟"; then
+      rm -rf "${WARP_DIR:?}"
+    fi
+  fi
+  if is_systemd; then
+    systemctl daemon-reload
+  fi
+  if [ -z "$PREFIX" ] && id -u psiphon >/dev/null 2>&1; then
+    userdel psiphon >/dev/null 2>&1 || true
+  fi
+  rm -f "$MULTI_BIN" "${PREFIX}/usr/local/bin/multi" "$SELF_BIN"
+  log ""
+  ok "Everything was removed. / همه چیز حذف شد."
+  log "Kept on purpose: BBR/sysctl tuning and the swapfile."
+  log "Inbounds/outbounds you created in the x-ui panel are NOT touched — delete them in the panel if you want."
+  log "اینباندها و خروجی‌هایی که در پنل ساخته‌ای دست نخورده‌اند؛ در صورت نیاز از داخل پنل حذف کن."
+}
+
+# Update: re-pull this script from GitHub, refresh the psiphon binary, restart services.
+update_cmd() {
+  need_root
+  log ""
+  log "========== Update / به‌روزرسانی =========="
+  log ""
+  log "1/3  Updating this script from GitHub..."
+  if fetch_self "$SELF_BIN"; then
+    ln -sf "$SELF_BIN" "$MULTI_BIN"
+    ln -sf "$SELF_BIN" /usr/local/bin/multi 2>/dev/null || true
+    ok "Script updated. / اسکریپت به‌روز شد."
+    # continue with the NEW code
+    exec "$SELF_BIN" update-post
+  fi
+  warn "Could not fetch the new script — continuing with the current one."
+  update_post
+}
+
+update_post() {
+  local cc
+  log ""
+  log "2/3  Updating the Psiphon binary and helper services..."
+  if is_systemd; then
+    for cc in $(list_installed_ccs); do
+      systemctl stop "psiphon@$(cc_lower "$cc")" >/dev/null 2>&1 || true
+    done
+  fi
+  FORCE_BIN=1
+  install_psiphon_binary
+  install_watchdog
+  log ""
+  log "3/3  Restarting services..."
+  if is_systemd; then
+    for cc in $(list_installed_ccs); do
+      systemctl restart "psiphon@$(cc_lower "$cc")" >/dev/null 2>&1 || true
+    done
+    if systemctl cat warp-socks.service >/dev/null 2>&1; then
+      systemctl restart warp-socks >/dev/null 2>&1 || true
+    fi
+    systemctl restart loc-watchdog.timer >/dev/null 2>&1 || true
+  fi
+  log ""
+  ok "Update finished. / به‌روزرسانی تمام شد.  (version $VERSION)"
+  log "Type  multi  to open the menu again. / برای باز کردن منو بنویس: multi"
+}
+
+main_menu() {
+  need_root
+  local c
+  while true; do
+    log ""
+    log "برای نصب، گزینه مورد نظر را وارد کنید."
+    show_main_menu
+    log "RAM free: $(mem_available_mb) MB    Installed countries: $(installed_count)"
+    print_selected
+    log ""
+    read -r -p "Your choice [1-8]: " c || c=8
+    case "$(echo "$c" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+      1) menu_install ;;
+      2) menu_uninstall ;;
+      3) update_cmd ;;
+      4) select_all_countries; menu_install ;;
+      5) menu_add_countries ;;
+      6) select_recommended; menu_install ;;
+      7)
+        status_cmd_with_ports
+        read -r -p "Press Enter to go back... " _ || true
+        ;;
+      8|q|quit|exit) log "Bye. / خدانگهدار. (type 'multi' to come back)"; exit 0 ;;
+      xui) menu_xui ;;
+      "") ;;
+      *) warn "Please type a number from 1 to 8. / یک عدد از 1 تا 8 وارد کن." ;;
+    esac
+  done
+}
+
+menu_xui() {
+  XUI_MAP_ARG=""
+  prompt_xui_map || true
+}
+
+status_cmd_with_ports() {
+  local cc
+  for cc in $(list_installed_ccs); do ensure_ports_for "$cc"; done
+  status_cmd
 }
 
 do_install() {
   detect_arch >/dev/null
   need_root
   mkdir -p "$CONF_DIR" "$PSI_DIR" "$BACKUP_DIR"
+  log ""
+  log "========== Installing / در حال نصب =========="
+  log ""
   apt_install
   install_tune
   install_psiphon_binary
@@ -2006,8 +2340,12 @@ do_install() {
   write_example_outbounds
   install_self
   log ""
-  ok "Backend install finished. / نصب بک‌اند تمام شد.  (${added} countries)"
+  log "========== Install finished / نصب تمام شد =========="
+  log ""
+  ok "Backend is ready: ${added} countries + WARP + auto-IP watchdog."
+  ok "بک‌اند آماده است. ربات تعویض خودکار آی‌پی هر ۳ دقیقه خودکار کار می‌کند."
   print_port_table
+  log ""
   probe_backends
   if [ "$SKIP_XUI" != 1 ]; then
     if [ -n "$XUI_MAP_ARG" ]; then
@@ -2017,15 +2355,18 @@ do_install() {
     fi
   fi
   log ""
-  log "Useful commands / دستورهای مفید:"
-  log "  sudo psiphon-multiloc status"
-  log "  sudo psiphon-multiloc add CH"
-  log "  sudo loc-watchdog.sh pick de"
-  log "  sudo psiphon-multiloc xui"
+  log "========== Useful commands / دستورهای مفید =========="
+  log ""
+  log "  multi                          open this menu again / باز کردن منو"
+  log "  multi status                   show status / وضعیت"
+  log "  multi add CH                   add one country / افزودن کشور"
+  log "  multi xui                      auto-add inbounds to x-ui / اتصال خودکار به پنل"
+  log "  loc-watchdog.sh pick de        force a new IP for Germany / تعویض دستی آی‌پی"
   log "  tail -f /var/log/loc-watchdog.log"
   log ""
   log "Logs use the server's local timezone. For Tehran:"
-  log "  sudo timedatectl set-timezone Asia/Tehran"
+  log "  timedatectl set-timezone Asia/Tehran"
+  log ""
 }
 
 main() {
@@ -2033,13 +2374,15 @@ main() {
   parse_args "$@"
   case "$COMMAND" in
     help) usage; exit 0 ;;
+    menu)
+      if [ ! -t 0 ]; then
+        die "No TTY. Run it in a terminal, or use:  --all --yes   or   --countries DE,NL,US --yes"
+      fi
+      main_menu
+      ;;
     status)
       need_root
-      init_catalog
-      # fill catalog ports so labels work for installed extras
-      local cc
-      for cc in $(list_installed_ccs); do ensure_ports_for "$cc"; done
-      status_cmd
+      status_cmd_with_ports
       ;;
     add)
       need_root
@@ -2078,12 +2421,24 @@ main() {
       if [ -n "$XUI_MAP_ARG" ]; then
         run_xui_automation "$XUI_MAP_ARG" "$XUI_TEMPLATE_PORT"
       else
-        ASSUME_YES=${ASSUME_YES:-0}
         prompt_xui_map
       fi
       ;;
+    update) update_cmd ;;
+    update-post) need_root; update_post ;;
+    uninstall) uninstall_all ;;
     install)
-      interactive_select
+      select_from_flags
+      if [ "${#SELECTED[@]}" -eq 0 ]; then
+        if [ -t 0 ]; then
+          main_menu
+        else
+          die "No countries selected. Use --all --yes or --countries DE,NL,US --yes"
+        fi
+      fi
+      if [ "$ASSUME_YES" != 1 ] && [ -t 0 ]; then
+        ram_confirm || exit 0
+      fi
       do_install
       ;;
     *)
