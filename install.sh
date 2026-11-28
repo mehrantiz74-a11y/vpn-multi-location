@@ -2765,7 +2765,11 @@ mux_summary() {
   log ""
   log "================================================================"
   ok "Done / انجام شد"
-  log "  cdn    countries:  address ${domain}  port ${cport}  TLS  SNI/Host ${domain}  path = per-country (see the panel link)"
+  if [ "$MUX_TLS_ON" = 1 ]; then
+    log "  cdn    countries:  address ${domain}  port ${cport}  TLS  SNI/Host ${domain}  path = per-country (see the panel link)"
+  else
+    log "  cdn    countries:  address ${domain}  port ${cport}  NO TLS (plain ws)  Host ${domain}  path = per-country (see the panel link)"
+  fi
   log "  direct countries:  address ${ip}  port = per-country  TLS (SNI ${domain})"
   log ""
   if [ "$need_cdn" = 1 ]; then
