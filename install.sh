@@ -1865,6 +1865,288 @@ prompt_xui_map() {
 }
 
 
+# ---------------------------------------------------------------------------
+# OPTIONAL: Enable CDN with a domain  (TLS + SNI + ALPN on x-ui inbounds)
+# Only runs when the user picks it (menu 8, or:  multi cdn <domain>).
+# ---------------------------------------------------------------------------
+CDN_CERT=""
+CDN_KEY=""
+CDN_ONLY_CREATED=0
+CDN_BACKUP_DIR="${PREFIX}/root/backups"
+
+valid_domain() {
+  echo "$1" | grep -qE '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$'
+}
+
+acme_bin() {
+  if command -v acme.sh >/dev/null 2>&1; then
+    command -v acme.sh
+  elif [ -x "${HOME:-/root}/.acme.sh/acme.sh" ]; then
+    echo "${HOME:-/root}/.acme.sh/acme.sh"
+  elif [ -x /root/.acme.sh/acme.sh ]; then
+    echo /root/.acme.sh/acme.sh
+  fi
+}
+
+# Issue a Let's Encrypt cert (standalone :80, ec-256) and install it for $1 (domain).
+# Sets CDN_CERT / CDN_KEY. Returns 1 on any failure (nothing else is changed).
+cdn_issue_cert() {
+  local domain=$1 acme dir
+  acme=$(acme_bin)
+  [ -n "$acme" ] || return 1
+  dir="${PREFIX}/etc/ssl/${domain}"
+  if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE '[:.]80$'; then
+    warn "Port 80 is in use; the standalone certificate request will probably fail."
+    warn "پورت 80 اشغال است؛ ممکن است دریافت گواهی ناموفق شود (سرویس روی پورت 80 را موقتاً خاموش کن)."
+  fi
+  log "Requesting a Let's Encrypt certificate for $domain (standalone, port 80)..."
+  log "در حال گرفتن گواهی Let's Encrypt برای $domain ..."
+  if ! "$acme" --issue -d "$domain" --standalone -k ec-256 --server letsencrypt; then
+    # exit code 2 = "certificate still valid, skipping": fine if it is already issued
+    if [ ! -d "${HOME:-/root}/.acme.sh/${domain}_ecc" ] && [ ! -d "/root/.acme.sh/${domain}_ecc" ]; then
+      return 1
+    fi
+    log "Using the existing certificate for $domain."
+  fi
+  mkdir -p "$dir"
+  if ! "$acme" --install-cert -d "$domain" --ecc \
+        --fullchain-file "$dir/fullchain.pem" --key-file "$dir/privkey.pem" \
+        --reloadcmd "systemctl restart x-ui 2>/dev/null || systemctl restart xray 2>/dev/null || true"; then
+    return 1
+  fi
+  chmod 600 "$dir/privkey.pem" 2>/dev/null || true
+  CDN_CERT="$dir/fullchain.pem"
+  CDN_KEY="$dir/privkey.pem"
+  return 0
+}
+
+# Check that cert + key exist, are non-empty and (when openssl is there) belong together.
+cdn_check_cert_files() {
+  local c=$1 k=$2
+  if [ ! -s "$c" ]; then warn "Certificate file not found or empty: $c / فایل گواهی پیدا نشد."; return 1; fi
+  if [ ! -s "$k" ]; then warn "Key file not found or empty: $k / فایل کلید پیدا نشد."; return 1; fi
+  if command -v openssl >/dev/null 2>&1; then
+    local a b
+    a=$(openssl x509 -in "$c" -noout -pubkey 2>/dev/null | openssl md5 2>/dev/null || true)
+    b=$(openssl pkey -in "$k" -pubout 2>/dev/null | openssl md5 2>/dev/null || true)
+    if [ -z "$a" ] || [ -z "$b" ] || [ "$a" != "$b" ]; then
+      warn "The certificate and the key do not match (or are unreadable). / گواهی و کلید با هم جور نیستند."
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# Writes TLS settings into x-ui inbounds. Caller backs up the DB and stops x-ui.
+apply_xui_tls() {
+  local domain=$1 cert=$2 key=$3 only_created=$4
+  python3 - "$XUI_DB" "$domain" "$cert" "$key" "$only_created" "$XUI_PORTS" <<'PY'
+import json, os, sqlite3, sys
+
+DB, DOMAIN, CERT, KEY, ONLY_CREATED, PORTS = sys.argv[1:7]
+wanted_tags = None
+if ONLY_CREATED == "1":
+    wanted_tags = set()
+    if os.path.isfile(PORTS):
+        for ln in open(PORTS):
+            p = ln.split()
+            if p and not ln.startswith("#") and len(p) >= 5:
+                wanted_tags.add(p[4])
+
+TLS_PROTOCOLS = {"vless", "vmess", "trojan", "shadowsocks"}
+con = sqlite3.connect(DB)
+con.row_factory = sqlite3.Row
+updated, skipped = [], []
+for r in con.execute("select id, port, remark, protocol, stream_settings, tag from inbounds order by port").fetchall():
+    label = f"{r['port']} {r['remark'] or ''}".strip()
+    if wanted_tags is not None and r["tag"] not in wanted_tags:
+        continue
+    if (r["protocol"] or "") not in TLS_PROTOCOLS:
+        skipped.append((label, "protocol has no TLS"))
+        continue
+    try:
+        ss = json.loads(r["stream_settings"] or "{}")
+    except Exception:
+        skipped.append((label, "unreadable stream settings"))
+        continue
+    if ss.get("security") == "reality":
+        skipped.append((label, "Reality inbound (left untouched)"))
+        continue
+    ss.setdefault("network", "tcp")
+    tls = ss.get("tlsSettings") if isinstance(ss.get("tlsSettings"), dict) else {}
+    tls.setdefault("minVersion", "1.2")
+    tls.setdefault("maxVersion", "1.3")
+    tls.setdefault("cipherSuites", "")
+    tls.setdefault("rejectUnknownSni", False)
+    tls.setdefault("disableSystemRoot", False)
+    tls.setdefault("enableSessionResumption", False)
+    tls["serverName"] = DOMAIN
+    tls["alpn"] = ["h2", "http/1.1"]
+    tls["certificates"] = [{
+        "certificateFile": CERT,
+        "keyFile": KEY,
+        "ocspStapling": 3600,
+        "oneTimeLoading": False,
+        "usage": "encipherment",
+        "buildChain": False,
+    }]
+    cs = tls.get("settings") if isinstance(tls.get("settings"), dict) else {}
+    cs.setdefault("allowInsecure", False)
+    cs.setdefault("fingerprint", "chrome")
+    cs["serverName"] = DOMAIN
+    tls["settings"] = cs
+    ss["security"] = "tls"
+    ss["tlsSettings"] = tls
+    ss.pop("realitySettings", None)
+    con.execute("update inbounds set stream_settings=? where id=?", (json.dumps(ss, ensure_ascii=False), r["id"]))
+    updated.append(label)
+con.commit()
+chk = con.execute("pragma integrity_check").fetchone()[0]
+if chk != "ok":
+    print("[ERROR] sqlite integrity_check failed:", chk, file=sys.stderr)
+    sys.exit(1)
+con.close()
+print(f"UPDATED {len(updated)}")
+for u in updated:
+    print(f"  [OK] {u}")
+for s, why in skipped:
+    print(f"  [skip] {s}: {why}")
+PY
+}
+
+# Full flow. $1 = domain (optional; asked when empty). Returns to the caller on any failure.
+cdn_enable() {
+  local domain=${1:-} ans choice scope
+  need_root
+  if ! xui_present; then
+    warn "x-ui database not found at $XUI_DB. Install the panel first. / پنل x-ui پیدا نشد."
+    return 1
+  fi
+  log ""
+  log "========== Enable CDN with domain (optional) =========="
+  log "==========    فعال‌سازی CDN با دامنه (اختیاری)    =========="
+  log ""
+  log "This sets TLS + SNI + ALPN (h2, http/1.1) with your domain on the x-ui inbounds."
+  log "روی اینباندهای پنل، TLS و SNI دامنه‌ات و ALPN مناسب CDN تنظیم می‌شود."
+  log ""
+  if [ -z "$domain" ]; then
+    if [ ! -t 0 ]; then die "Usage: multi cdn <domain>"; fi
+    read -r -p "Domain / دامنه (example: cdn.example.ir — Enter=cancel): " domain || domain=""
+    [ -n "$domain" ] || { log "Cancelled. / لغو شد."; return 0; }
+  fi
+  domain=$(echo "$domain" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+  if ! valid_domain "$domain"; then
+    warn "Invalid domain: $domain  (example: cdn.example.ir) / دامنه معتبر نیست."
+    return 1
+  fi
+
+  # --- certificate ---------------------------------------------------------
+  local cert="$CDN_CERT" key="$CDN_KEY"
+  if [ -z "$cert" ] || [ -z "$key" ]; then
+    local acme
+    acme=$(acme_bin)
+    choice=""
+    if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
+      log ""
+      log "---------- TLS certificate / گواهی TLS ----------"
+      log ""
+      if [ -n "$acme" ]; then
+        log "  1) Issue a new certificate automatically with acme.sh (port 80 must be free, domain must point to this server)"
+        log "     گرفتن خودکار گواهی با acme.sh (دامنه باید به همین سرور اشاره کند)"
+        log "  2) I already have a certificate + key files"
+        log "     گواهی و کلید را از قبل دارم"
+        read -r -p "Your choice [1-2] (Enter=1): " choice || choice=""
+        choice=${choice:-1}
+      else
+        log "acme.sh was not found, so please give existing certificate files."
+        log "acme.sh نصب نیست؛ مسیر فایل‌های گواهی و کلید را وارد کن."
+        choice=2
+      fi
+    else
+      if [ -n "$acme" ]; then choice=1; else choice=2; fi
+    fi
+    if [ "$choice" = 1 ]; then
+      if ! cdn_issue_cert "$domain"; then
+        warn "Certificate request FAILED. Nothing was changed. Check that $domain points to this server and port 80 is free."
+        warn "گرفتن گواهی ناموفق بود و هیچ تغییری اعمال نشد. مطمئن شو دامنه به آی‌پی همین سرور اشاره می‌کند و پورت 80 آزاد است."
+        return 1
+      fi
+      cert=$CDN_CERT; key=$CDN_KEY
+    else
+      if [ ! -t 0 ]; then
+        warn "Give --cert FILE and --key FILE. / مسیر گواهی و کلید را با --cert و --key بده."
+        return 1
+      fi
+      log ""
+      read -r -p "Certificate file (example: /etc/ssl/${domain}/fullchain.pem): " cert || cert=""
+      read -r -p "Private key file (example: /etc/ssl/${domain}/privkey.pem): " key || key=""
+    fi
+  fi
+  if ! cdn_check_cert_files "$cert" "$key"; then
+    warn "Nothing was changed. / هیچ تغییری اعمال نشد."
+    return 1
+  fi
+
+  # --- scope ---------------------------------------------------------------
+  scope=$CDN_ONLY_CREATED
+  if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
+    log ""
+    log "Apply to which inbounds? / روی کدام اینباندها اعمال شود؟"
+    log "  1) All inbounds in the panel (default)       همه‌ی اینباندها"
+    log "  2) Only the country inbounds this script created   فقط اینباندهای کشورها"
+    read -r -p "Your choice [1-2] (Enter=1): " ans || ans=""
+    if [ "${ans:-1}" = 2 ]; then scope=1; else scope=0; fi
+  fi
+  log ""
+  log "Domain      : $domain"
+  log "Certificate : $cert"
+  log "Key         : $key"
+  log "Scope       : $([ "$scope" = 1 ] && echo 'country inbounds only' || echo 'all inbounds')"
+  log ""
+  log "x-ui will be stopped for a few seconds; the database is backed up first."
+  log "پنل چند ثانیه متوقف می‌شود و قبلش از دیتابیس پشتیبان گرفته می‌شود."
+  if ! confirm "Apply now? / اعمال شود؟"; then
+    log "Cancelled. / لغو شد."
+    return 0
+  fi
+
+  mkdir -p "$CDN_BACKUP_DIR"
+  local bak out rc=0
+  bak="$CDN_BACKUP_DIR/x-ui-cdn-$(date +%Y%m%d-%H%M%S).db"
+  if is_systemd; then systemctl stop x-ui || true; fi
+  cp -a "$XUI_DB" "$bak"
+  rm -f "${XUI_DB}-wal" "${XUI_DB}-shm"
+  ok "Backup: $bak"
+  out=$(apply_xui_tls "$domain" "$cert" "$key" "$scope") || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    warn "Writing to x-ui failed; restoring the backup. / نوشتن ناموفق بود؛ پشتیبان برگردانده شد."
+    cp -a "$bak" "$XUI_DB"
+  fi
+  if is_systemd; then systemctl start x-ui || true; fi
+  [ "$rc" -eq 0 ] || return 1
+
+  local n
+  n=$(printf '%s\n' "$out" | awk '/^UPDATED/ {print $2}')
+  log ""
+  log "========== CDN settings applied / تنظیمات CDN اعمال شد =========="
+  log ""
+  printf '  %-22s %s\n' "Domain:" "$domain"
+  printf '  %-22s %s\n' "Certificate:" "$cert"
+  printf '  %-22s %s\n' "Key:" "$key"
+  printf '  %-22s %s\n' "Inbounds updated:" "${n:-0}"
+  printf '  %-22s %s\n' "DB backup:" "$bak"
+  log ""
+  printf '%s\n' "$out" | grep -E '^\s+\[' || true
+  log ""
+  log "Next steps / کارهای بعدی:"
+  log "  1) Point the domain's DNS (A record) / CDN (Arvan, Cloudflare) at this server."
+  log "     دامنه را در DNS/CDN (آروان یا کلادفلر) به آی‌پی این سرور وصل کن."
+  log "  2) In the client link keep  SNI = Host = $domain  and  ALPN = http/1.1  (for WebSocket through a CDN)."
+  log "     در لینک کلاینت: SNI و Host هر دو $domain و ALPN برابر http/1.1 باشد."
+  log "  3) Create/copy the client link inside the x-ui panel. Running this again is safe."
+  log ""
+}
+
 usage() {
   cat <<EOF2
 VPN Multi-Location  v${VERSION}
@@ -1886,6 +2168,8 @@ Non-interactive:
   sudo multi uninstall --yes                     # remove everything
   sudo multi pick de                             # force the watchdog to re-pick a server
   sudo multi xui                                 # auto-add inbounds/outbounds/routes to x-ui
+  sudo multi cdn cdn.example.ir                  # optional: TLS + SNI + ALPN for a CDN domain on x-ui inbounds
+  sudo multi cdn cdn.example.ir --cert FULLCHAIN --key PRIVKEY --created-only --yes
   sudo multi xui --map 'DE=2083,US=2443,WARP=2054' --template-port 443 --yes
 
 Options:
@@ -1899,6 +2183,8 @@ Options:
   --force-ram           Add countries even if free RAM is low
   --map MAP             For 'xui':  DE=2083,NL=8443,WARP=2054
   --template-port N     For 'xui': clone TLS/protocol from this inbound port
+  --cert FILE --key FILE  For 'cdn': existing certificate + key (otherwise acme.sh is offered)
+  --created-only        For 'cdn': only inbounds created by this script (default: all)
   --help, -h            Show this help
 
 Local SOCKS ports are always 127.0.0.1:400XX (see the table after install).
@@ -1922,11 +2208,14 @@ parse_args() {
       --force-ram) FORCE_RAM=1; shift ;;
       --map) XUI_MAP_ARG=${2:-}; shift 2 ;;
       --map=*) XUI_MAP_ARG=${1#--map=}; shift ;;
+      --cert) CDN_CERT=${2:-}; shift 2 ;;
+      --key) CDN_KEY=${2:-}; shift 2 ;;
+      --created-only) CDN_ONLY_CREATED=1; shift ;;
       --template-port) XUI_TEMPLATE_PORT=${2:-}; shift 2 ;;
       --template-port=*) XUI_TEMPLATE_PORT=${1#--template-port=}; shift ;;
       --help|-h) usage; exit 0 ;;
       --version) echo "$VERSION"; exit 0 ;;
-      add|remove|status|pick|xui|help|install|menu|update|update-post|uninstall)
+      add|remove|status|pick|xui|help|install|menu|update|update-post|uninstall|cdn)
         COMMAND=$1
         shift
         ;;
@@ -2020,7 +2309,8 @@ show_main_menu() {
   log " 5) Add one country (show country list, pick one by one)"
   log " 6) Recommended 11 countries"
   log " 7) Status"
-  log " 8) Exit"
+  log " 8) Enable CDN with domain (optional)"
+  log " 9) Exit"
   log "========================================"
   log "Tip: type  xui  to auto-add inbounds to the x-ui panel (optional)."
   log ""
@@ -2288,7 +2578,7 @@ main_menu() {
     log "RAM free: $(mem_available_mb) MB    Installed countries: $(installed_count)"
     print_selected
     log ""
-    read -r -p "Your choice [1-8]: " c || c=8
+    read -r -p "Your choice [1-9]: " c || c=9
     case "$(echo "$c" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
       1) menu_install ;;
       2) menu_uninstall ;;
@@ -2300,10 +2590,11 @@ main_menu() {
         status_cmd_with_ports
         read -r -p "Press Enter to go back... " _ || true
         ;;
-      8|q|quit|exit) log "Bye. / خدانگهدار. (type 'multi' to come back)"; exit 0 ;;
+      8) cdn_enable "" || true ;;
+      9|q|quit|exit) log "Bye. / خدانگهدار. (type 'multi' to come back)"; exit 0 ;;
       xui) menu_xui ;;
       "") ;;
-      *) warn "Please type a number from 1 to 8. / یک عدد از 1 تا 8 وارد کن." ;;
+      *) warn "Please type a number from 1 to 9. / یک عدد از 1 تا 9 وارد کن." ;;
     esac
   done
 }
@@ -2424,6 +2715,7 @@ main() {
         prompt_xui_map
       fi
       ;;
+    cdn) cdn_enable "${CMD_ARGS[0]:-}" ;;
     update) update_cmd ;;
     update-post) need_root; update_post ;;
     uninstall) uninstall_all ;;

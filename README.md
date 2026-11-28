@@ -23,7 +23,8 @@ A numbered menu opens:
  5) Add one country (show country list, pick one by one)
  6) Recommended 11 countries
  7) Status
- 8) Exit
+ 8) Enable CDN with domain (optional)
+ 9) Exit
 ========================================
 ```
 
@@ -41,6 +42,7 @@ multi --recommended --yes          # 11 recommended countries
 multi --countries DE,NL,US --yes --skip-xui
 multi add CH | multi remove JP | multi status | multi update | multi uninstall
 multi xui                          # auto-create x-ui inbounds/outbounds/routes
+multi cdn cdn.example.ir           # optional: TLS + SNI + ALPN for a CDN domain on x-ui inbounds
 ```
 
 ## What it installs
