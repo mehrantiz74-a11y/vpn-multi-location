@@ -2299,20 +2299,80 @@ select_from_flags() {
 # ---------------------------------------------------------------------------
 # Interactive main menu
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Menu colors: only for the interactive menu, only on a color-capable TTY.
+# NO_COLOR (any value) or TERM=dumb or a pipe/redirect => plain text, no escapes.
+# ---------------------------------------------------------------------------
+C_RESET=""; C_BOLD=""; C_DIM=""; C_CYAN=""; C_GREEN=""; C_YELLOW=""; C_WHITE=""
+
+setup_colors() {
+  C_RESET=""; C_BOLD=""; C_DIM=""; C_CYAN=""; C_GREEN=""; C_YELLOW=""; C_WHITE=""
+  [ -t 1 ] || return 0
+  [ -z "${NO_COLOR:-}" ] || return 0
+  case "${TERM:-dumb}" in dumb|unknown|"") return 0 ;; esac
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_CYAN=$'\033[96m'
+  C_GREEN=$'\033[92m'
+  C_YELLOW=$'\033[93m'
+  C_WHITE=$'\033[97m'
+}
+
+utf8_ok() {
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) return 0 ;; esac
+  return 1
+}
+
+print_banner() {
+  local line
+  if utf8_ok; then
+    while IFS= read -r line; do
+      printf '%s\n' "${C_BOLD}${C_CYAN}${line}${C_RESET}"
+    done <<'BANNER'
+███╗   ███╗ ██████╗ ██╗  ██╗███████╗███████╗███╗   ██╗██╗
+████╗ ████║██╔═══██╗██║  ██║██╔════╝██╔════╝████╗  ██║██║
+██╔████╔██║██║   ██║███████║███████╗█████╗  ██╔██╗ ██║██║
+██║╚██╔╝██║██║   ██║██╔══██║╚════██║██╔══╝  ██║╚██╗██║██║
+██║ ╚═╝ ██║╚██████╔╝██║  ██║███████║███████╗██║ ╚████║██║
+╚═╝     ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚══════╝╚══════╝╚═╝  ╚═══╝╚═╝
+BANNER
+  else
+    while IFS= read -r line; do
+      printf '%s\n' "${C_BOLD}${C_CYAN}${line}${C_RESET}"
+    done <<'BANNER'
+ __  __  ___  _   _ ____  _____ _   _ ___ 
+|  \/  |/ _ \| | | / ___|| ____| \ | |_ _|
+| |\/| | | | | |_| \___ \|  _| |  \| || | 
+| |  | | |_| |  _  |___) | |___| |\  || | 
+|_|  |_|\___/|_| |_|____/|_____|_| \_|___|
+BANNER
+  fi
+}
+
+# One numbered menu line: number in bright yellow, text in green.
+menu_item() {
+  printf ' %s%s)%s %s%s%s\n' "${C_BOLD}${C_YELLOW}" "$1" "${C_RESET}" "${C_GREEN}" "$2" "${C_RESET}"
+}
+
 show_main_menu() {
+  setup_colors
+  local bar="${C_CYAN}${C_BOLD}"
   log ""
-  log "========== VPN Multi-Location =========="
-  log " 1) Install"
-  log " 2) Uninstall"
-  log " 3) Update"
-  log " 4) All countries (18)"
-  log " 5) Add one country (show country list, pick one by one)"
-  log " 6) Recommended 11 countries"
-  log " 7) Status"
-  log " 8) Enable CDN with domain (optional)"
-  log " 9) Exit"
-  log "========================================"
-  log "Tip: type  xui  to auto-add inbounds to the x-ui panel (optional)."
+  print_banner
+  log ""
+  printf '%s\n' "${bar}==========${C_RESET} ${C_BOLD}${C_WHITE}VPN Multi-Location${C_RESET} ${bar}==========${C_RESET}"
+  menu_item 1 "Install"
+  menu_item 2 "Uninstall"
+  menu_item 3 "Update"
+  menu_item 4 "All countries (18)"
+  menu_item 5 "Add one country (show country list, pick one by one)"
+  menu_item 6 "Recommended 11 countries"
+  menu_item 7 "Status"
+  menu_item 8 "Enable CDN with domain ${C_DIM}(optional)"
+  menu_item 9 "Exit"
+  printf '%s\n' "${bar}========================================${C_RESET}"
+  printf '%s\n' "${C_DIM}Tip: type  xui  to auto-add inbounds to the x-ui panel (optional).${C_RESET}"
   log ""
 }
 
@@ -2578,7 +2638,8 @@ main_menu() {
     log "RAM free: $(mem_available_mb) MB    Installed countries: $(installed_count)"
     print_selected
     log ""
-    read -r -p "Your choice [1-9]: " c || c=9
+    printf '%s' "${C_BOLD}${C_YELLOW}Your choice [1-9]: ${C_RESET}"
+    read -r c || c=9
     case "$(echo "$c" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
       1) menu_install ;;
       2) menu_uninstall ;;
