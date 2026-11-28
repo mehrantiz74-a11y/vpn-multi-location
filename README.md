@@ -43,6 +43,7 @@ multi --countries DE,NL,US --yes --skip-xui
 multi add CH | multi remove JP | multi status | multi update | multi uninstall
 multi xui                          # auto-create x-ui inbounds/outbounds/routes
 multi cdn cdn.example.ir           # optional: TLS + SNI + ALPN for a CDN domain on x-ui inbounds
+multi cdn cdn.example.ir --mux     # all countries through the CDN on ONE port (nginx path routing) + direct TCP inbounds
 ```
 
 ## What it installs

@@ -1214,13 +1214,23 @@ PY
 # Safe: caller must already have backed up the DB and stopped x-ui.
 apply_xui_map() {
   local map=$1 template_port=${2:-}
-  python3 - "$XUI_DB" "$LOCFILE" "$map" "$template_port" "$XUI_PORTS" "$WARP_SOCKS_PORT" "$WITH_TCP" <<'PY'
+  MUX_DOMAIN="$MUX_DOMAIN" MUX_CERT="$CDN_CERT" MUX_KEY="$CDN_KEY" MUX_CDN_PORT="$CDN_PORT" MUX_SERVER_IP="$CDN_SERVER_IP" \
+    python3 - "$XUI_DB" "$LOCFILE" "$map" "$template_port" "$XUI_PORTS" "$WARP_SOCKS_PORT" "$WITH_TCP" <<'PY'
 import json, os, secrets, sqlite3, sys, time, uuid, copy
 
 DB, LOCFILE, MAPSTR, TPORT, PORTS_OUT, WARP_PORT, TCP_MODE = sys.argv[1:8]
 WARP_PORT = int(WARP_PORT)
 WITH_TCP = TCP_MODE == "1"
 NOW = int(time.time() * 1000)
+# CDN multiplex mode (set by "multi cdn <domain> --mux"): every WebSocket inbound listens on
+# 127.0.0.1 behind ONE nginx port; the TCP inbounds are public, TLS, and linked by server IP.
+MUX_DOMAIN = os.environ.get("MUX_DOMAIN", "").strip().lower()
+MUX = bool(MUX_DOMAIN)
+MUX_CERT = os.environ.get("MUX_CERT", "")
+MUX_KEY = os.environ.get("MUX_KEY", "")
+MUX_CDN_PORT = int(os.environ.get("MUX_CDN_PORT", "443") or 443)
+MUX_SERVER_IP = os.environ.get("MUX_SERVER_IP", "").strip()
+MUX_BASE = 20000   # first internal (127.0.0.1) port for the WebSocket inbounds
 
 def die(msg):
     print("[ERROR]", msg, file=sys.stderr)
@@ -1385,7 +1395,13 @@ if TPORT:
     if template is None:
         die(f"Template inbound on port {TPORT} was not found.")
 elif rows:
-    # prefer vless+tls+tcp, then any vless, then first inbound
+    # prefer vless+tls+tcp, then any vless, then first inbound (never one of our own country inbounds)
+    our_tags = set()
+    if os.path.isfile(PORTS_OUT):
+        for _ln in open(PORTS_OUT):
+            _p = _ln.split()
+            if _p and not _ln.startswith("#") and len(_p) >= 5:
+                our_tags.add(_p[4])
     def score(r):
         try:
             ss = jload(r["stream_settings"])
@@ -1398,6 +1414,8 @@ elif rows:
             s += 2
         if (ss.get("network") or "tcp") == "tcp":
             s += 1
+        if r["tag"] in our_tags or (r["listen"] or "") == "127.0.0.1":
+            s -= 100
         return s
     template = sorted(rows, key=score, reverse=True)[0]
 
@@ -1541,6 +1559,55 @@ def make_settings(kind="tcp"):
         return json.dumps({"clients": clients, "decryption": "none", "fallbacks": []}, ensure_ascii=False)
     return json.dumps({"clients": clients}, ensure_ascii=False)
 
+# ---- MUX: remove the country inbounds this script made earlier (they are recreated below) ----
+kept_paths = {}
+if MUX:
+    import re
+    our_tags2, key_of_tag = set(), {}
+    if os.path.isfile(PORTS_OUT):
+        for _ln in open(PORTS_OUT):
+            _p = _ln.split()
+            if _p and not _ln.startswith("#") and len(_p) >= 5:
+                our_tags2.add(_p[4])
+                key_of_tag[_p[4]] = _p[0]
+    en_names = {en.lower() for en, _f in NAMES.values()}
+    def is_ours(r):
+        if template is not None and r["id"] == template["id"]:
+            return False
+        if r["tag"] in our_tags2:
+            return True
+        base = re.sub(r"\s+(WS|TCP)$", "", (r["remark"] or "").strip(), flags=re.I).lower()
+        return any(base.endswith(n) and len(base) <= len(n) + 6 for n in en_names)
+    old_rows = [r for r in con.execute("select * from inbounds") if is_ours(r)]
+    tables0 = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+    deleted_tags = set()
+    for r in old_rows:
+        try:
+            _ss = jload(r["stream_settings"])
+        except Exception:
+            _ss = {}
+        _wp = (_ss.get("wsSettings") or {}).get("path")
+        _key = key_of_tag.get(r["tag"], "")
+        if _wp and _key and not _key.endswith("-tcp"):
+            kept_paths[_key.upper()] = _wp
+        for _t, _col in (("client_inbounds", "inbound_id"), ("client_traffics", "inbound_id")):
+            if _t in tables0:
+                con.execute(f"delete from {_t} where {_col}=?", (r["id"],))
+        con.execute("delete from inbounds where id=?", (r["id"],))
+        deleted_tags.add(r["tag"])
+        used_ports.discard(int(r["port"]))
+    if old_rows:
+        print(f"[OK] removed {len(old_rows)} old country inbounds (recreated below; WebSocket paths are kept)")
+    keep_rules = []
+    for rule in tpl["routing"]["rules"]:
+        tags = rule.get("inboundTag") or []
+        if rule.get("ruleTag") in ("psiphon-dns", "psiphon-udp"):
+            rule["inboundTag"] = [t for t in tags if t not in deleted_tags]
+        elif tags and set(tags) <= deleted_tags:
+            continue
+        keep_rules.append(rule)
+    tpl["routing"]["rules"] = keep_rules
+
 max_sort = 0
 try:
     row = con.execute("select max(sub_sort_index) from inbounds").fetchone()
@@ -1587,7 +1654,22 @@ def next_free(start):
     return p
 
 expanded = []
-for cc, pub, tcp_port in mapping:
+if MUX:
+    reserved.add(MUX_CDN_PORT)
+    for cc, pub, _t in mapping:
+        if pub == MUX_CDN_PORT:
+            die(f"TCP port {pub} for {cc} equals the CDN/nginx port. Pick another TCP port.")
+    for cc, pub, _t in mapping:
+        key = cc.lower()
+        wp = prev_ports.get(key)
+        if wp is not None and MUX_BASE <= wp < MUX_BASE + 10000 and wp not in reserved:
+            reserved.add(wp)
+        else:
+            wp = next_free(MUX_BASE)
+        expanded.append((cc, wp, "ws"))
+        if WITH_TCP:
+            expanded.append((cc, pub, "tcp"))
+for cc, pub, tcp_port in ([] if MUX else mapping):
     expanded.append((cc, pub, "ws"))
     if not WITH_TCP or tcp_port == 0:
         continue
@@ -1611,11 +1693,40 @@ for _r in con.execute("select stream_settings from inbounds"):
         pass
 
 def unique_path(cc):
+    kp = kept_paths.get(cc.upper())
+    if kp and kp not in used_paths:
+        used_paths.add(kp)
+        return kp
     while True:
         p = "/" + secrets.token_hex(4) + "-" + cc.lower()
         if p not in used_paths:
             used_paths.add(p)
             return p
+
+def build_stream_mux(kind, cc, pub):
+    if kind == "ws":
+        ss = {
+            "network": "ws", "security": "none",
+            "wsSettings": {"acceptProxyProtocol": False, "path": unique_path(cc), "host": MUX_DOMAIN, "headers": {}},
+            "externalProxy": [{"forceTls": "tls", "dest": MUX_DOMAIN, "port": MUX_CDN_PORT, "remark": "",
+                               "sni": MUX_DOMAIN, "fingerprint": "chrome", "alpn": ["http/1.1"]}],
+        }
+    else:
+        ss = {
+            "network": "tcp", "security": "tls",
+            "tcpSettings": {"acceptProxyProtocol": False, "header": {"type": "none"}},
+            "tlsSettings": {
+                "serverName": MUX_DOMAIN, "minVersion": "1.2", "maxVersion": "1.3",
+                "cipherSuites": "", "rejectUnknownSni": False, "disableSystemRoot": False,
+                "enableSessionResumption": False,
+                "certificates": [{"certificateFile": MUX_CERT, "keyFile": MUX_KEY, "oneTimeLoading": False,
+                                  "usage": "encipherment", "buildChain": False}],
+                "alpn": ["h2", "http/1.1"], "echServerKeys": "", "echForceQuery": "none",
+                "settings": {"allowInsecure": False, "fingerprint": "chrome"},
+            },
+            "externalProxy": [{"forceTls": "same", "dest": MUX_SERVER_IP, "port": pub, "remark": ""}],
+        }
+    return json.dumps(ss, ensure_ascii=False)
 
 def build_stream(kind, cc):
     try:
@@ -1701,11 +1812,11 @@ for cc, pub, kind in expanded:
         "traffic_reset": "never",
         "traffic_reset_day": 1,
         "last_traffic_reset_time": 0,
-        "listen": "",
+        "listen": "127.0.0.1" if (MUX and kind == "ws") else "",
         "port": pub,
         "protocol": proto,
         "settings": make_settings(kind),
-        "stream_settings": build_stream(kind, cc),
+        "stream_settings": build_stream_mux(kind, cc, pub) if MUX else build_stream(kind, cc),
         "tag": in_tag,
         "sniffing": sniff_s,
         "share_addr_strategy": share_strategy,
@@ -1872,6 +1983,14 @@ prompt_xui_map() {
     log "Skipped. You can do it later with:  multi xui"
     return 1
   fi
+  if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
+    local cans
+    log "If you have a DOMAIN behind a CDN (Arvan / Cloudflare) answer y: ALL countries then work over WebSocket through the CDN on one port (nginx does the routing)."
+    log "اگر دامنه‌ای داری که پشت CDN (آروان/کلودفلر) است، y بزن: همه کشورها روی یک پورت از CDN رد می‌شوند (nginx مسیریابی می‌کند)."
+    read -r -p "Do you have a domain behind a CDN? [y/N]: " cans || cans=""
+    case "$cans" in y|Y|yes|YES|بله) cdn_mux ""; return $? ;; esac
+    log ""
+  fi
   log ""
   log "---------- Step 1: existing inbounds / اینباندهای فعلی پنل ----------"
   log ""
@@ -1975,6 +2094,7 @@ prompt_xui_map() {
 CDN_CERT=""
 CDN_KEY=""
 CDN_ONLY_CREATED=0
+CDN_MUX=0
 CDN_PORT=443
 CDN_BACKUP_DIR="${PREFIX}/root/backups"
 
@@ -2015,7 +2135,7 @@ cdn_issue_cert() {
   mkdir -p "$dir"
   if ! "$acme" --install-cert -d "$domain" --ecc \
         --fullchain-file "$dir/fullchain.pem" --key-file "$dir/privkey.pem" \
-        --reloadcmd "systemctl restart x-ui 2>/dev/null || systemctl restart xray 2>/dev/null || true"; then
+        --reloadcmd "systemctl restart x-ui 2>/dev/null || systemctl restart xray 2>/dev/null || true; systemctl reload nginx 2>/dev/null || true"; then
     return 1
   fi
   chmod 600 "$dir/privkey.pem" 2>/dev/null || true
@@ -2079,9 +2199,12 @@ def new_path(port):
             return p
 
 ws_count = 0
-for r in con.execute("select id, port, remark, protocol, stream_settings, tag from inbounds order by port").fetchall():
+for r in con.execute("select id, port, remark, protocol, stream_settings, tag, listen from inbounds order by port").fetchall():
     label = f"{r['port']} {r['remark'] or ''}".strip()
     if wanted_tags is not None and r["tag"] not in wanted_tags:
+        continue
+    if (r["listen"] or "") == "127.0.0.1":
+        skipped.append((label, "behind the nginx reverse proxy (multi cdn --mux); left untouched"))
         continue
     if (r["protocol"] or "") not in TLS_PROTOCOLS:
         skipped.append((label, "protocol has no TLS"))
@@ -2167,6 +2290,375 @@ PY
 }
 
 # Full flow. $1 = domain (optional; asked when empty). Returns to the caller on any failure.
+# Gets (or issues) the TLS certificate for $1 and sets CDN_CERT / CDN_KEY. Returns 1 on failure.
+cdn_prepare_cert() {
+  local domain=$1 acme choice cert="$CDN_CERT" key="$CDN_KEY"
+  if [ -z "$cert" ] || [ -z "$key" ]; then
+    acme=$(acme_bin)
+    choice=""
+    if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
+      log ""
+      log "---------- TLS certificate / گواهی TLS ----------"
+      log ""
+      if [ -n "$acme" ]; then
+        log "  1) Issue a new certificate automatically with acme.sh (port 80 must be free, domain must point to this server)"
+        log "     گرفتن خودکار گواهی با acme.sh (دامنه باید به همین سرور اشاره کند)"
+        log "  2) I already have a certificate + key files"
+        log "     گواهی و کلید را از قبل دارم"
+        read -r -p "Your choice [1-2] (Enter=1): " choice || choice=""
+        choice=${choice:-1}
+      else
+        log "acme.sh was not found, so please give existing certificate files."
+        log "acme.sh نصب نیست؛ مسیر فایل‌های گواهی و کلید را وارد کن."
+        choice=2
+      fi
+    else
+      if [ -n "$acme" ]; then choice=1; else choice=2; fi
+    fi
+    if [ "$choice" = 1 ]; then
+      if ! cdn_issue_cert "$domain"; then
+        warn "Certificate request FAILED. Check that $domain points to this server (turn the CDN cloud icon OFF while issuing) and port 80 is free."
+        warn "گرفتن گواهی ناموفق بود. مطمئن شو دامنه به آی‌پی همین سرور اشاره می‌کند (موقع گرفتن گواهی ابر CDN را خاموش کن) و پورت 80 آزاد است."
+        return 1
+      fi
+      cert=$CDN_CERT; key=$CDN_KEY
+    else
+      if [ ! -t 0 ]; then
+        warn "Give --cert FILE and --key FILE. / مسیر گواهی و کلید را با --cert و --key بده."
+        return 1
+      fi
+      log ""
+      read -r -p "Certificate file (example: /etc/ssl/${domain}/fullchain.pem): " cert || cert=""
+      read -r -p "Private key file (example: /etc/ssl/${domain}/privkey.pem): " key || key=""
+    fi
+  fi
+  if ! cdn_check_cert_files "$cert" "$key"; then
+    return 1
+  fi
+  CDN_CERT=$cert; CDN_KEY=$key
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# CDN multiplex mode: ALL countries over WebSocket through ONE CDN port.
+# A CDN (Arvan, Cloudflare) proxies only a few HTTPS ports and forwards
+# client:PORT -> origin:SAME PORT, so 18 countries cannot have 18 CDN ports.
+# Fix: nginx listens on ONE supported port (default 443), terminates TLS with
+# your domain certificate, and routes by WebSocket PATH to every country's
+# xray inbound (which listens only on 127.0.0.1). Plain TCP inbounds stay
+# public (direct, by server IP) because raw TCP cannot pass through a CDN.
+# ---------------------------------------------------------------------------
+MUX_SUPPORTED_PORTS="443 8443 2053 2083 2087 2096"
+NGINX_CONF="${PREFIX}/etc/nginx/conf.d/vpn-multi-location.conf"
+CDN_SERVER_IP=""
+MUX_DOMAIN=""
+
+detect_server_ip() {
+  local u addr=""
+  for u in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
+    addr=$(curl -4 -fsS -m 6 "$u" 2>/dev/null | tr -d '[:space:]') || addr=""
+    if echo "$addr" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then echo "$addr"; return 0; fi
+  done
+  addr=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}') || addr=""
+  [ -n "$addr" ] && echo "$addr"
+  return 0
+}
+
+valid_ipv4() {
+  echo "${1:-}" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
+  local o
+  for o in $(echo "$1" | tr '.' ' '); do [ "$o" -le 255 ] || return 1; done
+  return 0
+}
+
+xui_setting() {
+  python3 - "$XUI_DB" "$1" <<'PY' 2>/dev/null || true
+import sqlite3, sys
+try:
+    con = sqlite3.connect(sys.argv[1])
+    r = con.execute("select value from settings where key=?", (sys.argv[2],)).fetchone()
+    print(r[0] if r else "")
+except Exception:
+    print("")
+PY
+}
+
+# Who listens on a TCP port? (prints the process names; empty if free)
+port_owner() {
+  ss -ltnpH "sport = :$1" 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | sort -u | tr '\n' ' '
+}
+
+mux_install_nginx() {
+  if command -v nginx >/dev/null 2>&1; then return 0; fi
+  if [ -n "$PREFIX" ]; then return 0; fi
+  log "Installing nginx (reverse proxy for the CDN port)... / در حال نصب nginx ..."
+  if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx >/dev/null 2>&1 || return 1
+  fi
+  MUX_NGINX_FRESH=1
+  return 0
+}
+MUX_NGINX_FRESH=0
+
+# Generate the nginx config from the x-ui database: one exact-match location per
+# WebSocket inbound that listens on 127.0.0.1.
+mux_render_nginx() {
+  local domain=$1 cert=$2 key=$3 port=$4
+  python3 - "$XUI_DB" "$domain" "$cert" "$key" "$port" <<'PY'
+import json, sqlite3, sys
+db, domain, cert, key, port = sys.argv[1:6]
+con = sqlite3.connect(db)
+rows = []
+for iid, remark, lport, listen, ss in con.execute("select id, remark, port, listen, stream_settings from inbounds order by port"):
+    try:
+        s = json.loads(ss or "{}")
+    except Exception:
+        continue
+    if s.get("network") != "ws":
+        continue
+    sec = s.get("security") or "none"
+    path = (s.get("wsSettings") or {}).get("path") or ""
+    if not path.startswith("/"):
+        continue
+    if (listen or "") == "127.0.0.1" and sec == "none":
+        rows.append((path, lport, remark or "", "http"))
+    elif sec == "tls" and (listen or "") in ("", "0.0.0.0"):
+        # an existing public WS+TLS inbound whose link already says domain:cdn-port: reach it through nginx too
+        ep = (s.get("externalProxy") or [{}])[0]
+        if ep.get("dest") == domain and str(ep.get("port")) == str(port):
+            rows.append((path, lport, remark or "", "https"))
+out = []
+out.append("# Managed by VPN Multi-Location (multi cdn --mux). Regenerated on every run; do not edit by hand.")
+out.append("server {")
+out.append(f"    listen {port} ssl default_server;")
+out.append(f"    server_name {domain};")
+out.append(f"    ssl_certificate {cert};")
+out.append(f"    ssl_certificate_key {key};")
+out.append("    ssl_protocols TLSv1.2 TLSv1.3;")
+out.append("    ssl_session_cache shared:vml_ssl:10m;")
+out.append("    ssl_session_timeout 1d;")
+out.append("    location / { return 404; }")
+for path, lport, remark, scheme in rows:
+    out.append("")
+    out.append(f"    # {remark or 'WebSocket'}")
+    out.append(f"    location = {path} {{")
+    out.append(f"        proxy_pass {scheme}://127.0.0.1:{lport};")
+    if scheme == "https":
+        out.append("        proxy_ssl_server_name on;")
+        out.append(f"        proxy_ssl_name {domain};")
+    out.append("        proxy_http_version 1.1;")
+    out.append("        proxy_set_header Upgrade $http_upgrade;")
+    out.append('        proxy_set_header Connection "upgrade";')
+    out.append(f"        proxy_set_header Host {domain};")
+    out.append("        proxy_set_header X-Real-IP $remote_addr;")
+    out.append("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;")
+    out.append("        proxy_read_timeout 86400s;")
+    out.append("        proxy_send_timeout 86400s;")
+    out.append("        proxy_buffering off;")
+    out.append("    }")
+out.append("}")
+print("\n".join(out))
+sys.stderr.write(f"{len(rows)}\n")
+PY
+}
+
+mux_nginx_apply() {
+  local domain=$1 cert=$2 key=$3 port=$4 tmp bak="" n
+  mux_install_nginx || { warn "Could not install nginx. / نصب nginx ناموفق بود."; return 1; }
+  tmp=$(mktemp)
+  n=$(mux_render_nginx "$domain" "$cert" "$key" "$port" 2>&1 >"$tmp" | tail -1)
+  mkdir -p "$(dirname "$NGINX_CONF")"
+  if [ -f "$NGINX_CONF" ]; then
+    mkdir -p "$BACKUP_DIR"
+    bak="$BACKUP_DIR/nginx-vpn-multi-location-$(date +%Y%m%d-%H%M%S).conf"
+    cp -a "$NGINX_CONF" "$bak"
+  fi
+  cp "$tmp" "$NGINX_CONF"; rm -f "$tmp"
+  if [ "$MUX_NGINX_FRESH" = 1 ]; then
+    # the distro default site would also answer on port 80; remove it only when WE just installed nginx
+    rm -f "${PREFIX}/etc/nginx/sites-enabled/default"
+  fi
+  if command -v nginx >/dev/null 2>&1 && [ -z "$PREFIX" ]; then
+    if ! nginx -t >/dev/null 2>&1; then
+      warn "nginx -t failed with the new config:"
+      nginx -t 2>&1 | sed 's/^/    /' >&2 || true
+      if [ -n "$bak" ]; then cp -a "$bak" "$NGINX_CONF"; else rm -f "$NGINX_CONF"; fi
+      return 1
+    fi
+    if is_systemd; then
+      systemctl enable nginx >/dev/null 2>&1 || true
+      if systemctl is-active --quiet nginx; then systemctl reload nginx; else systemctl start nginx; fi
+      if ! systemctl is-active --quiet nginx; then
+        warn "nginx did not start. Check: journalctl -u nginx -n 30"
+        return 1
+      fi
+    fi
+  fi
+  ok "nginx: port $port -> ${n:-?} WebSocket paths ($NGINX_CONF)"
+  return 0
+}
+
+# Interactive/one-shot setup: all countries through the CDN on one port.
+cdn_mux() {
+  local domain=${1:-} ans cport tp panel_port sub_port ip map="" cc idx=0 total=0 n p h
+  need_root
+  if ! xui_present; then
+    warn "x-ui database not found at $XUI_DB. Install the panel first. / پنل x-ui پیدا نشد."
+    return 1
+  fi
+  log ""
+  log "========== CDN for ALL countries (WebSocket + nginx) =========="
+  log "==========   CDN برای همه کشورها (WebSocket + nginx)   =========="
+  log ""
+  log "A CDN proxies only a few HTTPS ports, so all countries share ONE port:"
+  log "  - nginx listens on that port with your domain certificate and routes by WebSocket PATH."
+  log "  - Each country gets a WebSocket inbound on 127.0.0.1 (invisible from outside) + a plain TCP inbound (direct, by server IP)."
+  log "CDN فقط چند پورت HTTPS را عبور می‌دهد؛ پس همه کشورها روی یک پورت هستند و nginx بر اساس مسیر (path) تقسیم می‌کند."
+  log "هر کشور: یک اینباند WebSocket (پشت nginx، روی 127.0.0.1) و یک اینباند TCP مستقیم (با آی‌پی سرور)."
+  log ""
+  if [ -z "$domain" ]; then
+    if [ ! -t 0 ]; then die "Usage: multi cdn <domain> --mux"; fi
+    read -r -p "Domain / دامنه (example: cdn.example.ir — Enter=cancel): " domain || domain=""
+    [ -n "$domain" ] || { log "Cancelled. / لغو شد."; return 0; }
+  fi
+  domain=$(echo "$domain" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+  if ! valid_domain "$domain"; then
+    warn "Invalid domain: $domain / دامنه معتبر نیست."
+    return 1
+  fi
+
+  # certificate
+  if ! cdn_prepare_cert "$domain"; then
+    warn "Nothing was changed. / هیچ تغییری اعمال نشد."
+    return 1
+  fi
+
+  # CDN / nginx port
+  cport=$CDN_PORT
+  if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
+    log ""
+    log "The CDN port is the HTTPS port clients use AND the port nginx listens on (the CDN forwards the same port to your server)."
+    log "پورت CDN: پورتی که کلاینت وصل می‌شود و nginx روی همان گوش می‌دهد. پورت‌های مجاز: $MUX_SUPPORTED_PORTS"
+    read -r -p "CDN HTTPS port (Enter=${CDN_PORT}): " ans || ans=""
+    cport=${ans:-$CDN_PORT}
+  fi
+  if ! echo "$cport" | grep -qE '^[0-9]+$' || [ "$cport" -lt 1 ] || [ "$cport" -gt 65535 ]; then
+    warn "Invalid port: $cport"; return 1
+  fi
+  if ! echo " $MUX_SUPPORTED_PORTS " | grep -q " $cport "; then
+    warn "Port $cport is not an HTTPS port that Arvan/Cloudflare proxy ($MUX_SUPPORTED_PORTS). The CDN will NOT forward it."
+    warn "پورت $cport جزو پورت‌های HTTPS قابل عبور CDN نیست؛ CDN آن را عبور نمی‌دهد."
+    confirm "Use it anyway? / با این حال ادامه بدهم؟" || return 1
+  fi
+  panel_port=$(xui_panel_port)
+  sub_port=$(xui_setting subPort)
+  if [ "$cport" = "$panel_port" ] || [ "$cport" = "$sub_port" ]; then
+    warn "Port $cport is used by the x-ui panel/subscription. Pick another CDN port (e.g. 443 or 8443)."
+    warn "پورت $cport مال پنل/ساب x-ui است؛ پورت دیگری انتخاب کن."
+    return 1
+  fi
+  CDN_PORT=$cport
+  local owner
+  owner=$(port_owner "$cport")
+  if [ -n "$owner" ] && ! echo "$owner" | grep -q nginx; then
+    warn "Port $cport is already used by: $owner"
+    warn "Free it first (for example move that x-ui inbound to another port) or choose another CDN port."
+    warn "پورت $cport الان در اختیار «$owner» است. آن را آزاد کن (مثلاً اینباند x-ui را به پورت دیگر ببر) یا پورت CDN دیگری بگیر."
+    return 1
+  fi
+
+  # server IP (TCP links must use it: the domain is CDN-proxied)
+  ip=${CDN_SERVER_IP:-$(detect_server_ip)}
+  if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
+    read -r -p "Server public IP for the direct TCP links (Enter=${ip:-?}): " ans || ans=""
+    ip=${ans:-$ip}
+  fi
+  if ! valid_ipv4 "$ip"; then
+    warn "Could not determine a valid server IPv4 (got '${ip}'). Use: --server-ip A.B.C.D"
+    return 1
+  fi
+  CDN_SERVER_IP=$ip
+
+  # per-country TCP ports: previous run -> suggestion (WS suggestion + 1)
+  local used=" $cport $panel_port $sub_port " key prev
+  if [ -n "$XUI_MAP_ARG" ]; then
+    map=$XUI_MAP_ARG
+  else
+    total=$(awk 'NF && $1 !~ /^#/' "$LOCFILE" 2>/dev/null | wc -l)
+    while read -r n p h cc _rest; do
+      case "${n:-}" in ''|\#*) continue ;; esac
+      idx=$((idx + 1))
+      cc=$(normalize_cc "${cc:-$n}")
+      key=$(cc_lower "$cc")-tcp
+      prev=$(awk -v k="$key" '$1==k {print $2; exit}' "$XUI_PORTS" 2>/dev/null || true)
+      tp=${prev:-$(( ${CC_SUGGESTED[$cc]:-2082} + 1 ))}
+      while echo "$used" | grep -q " $tp "; do tp=$((tp + 1)); done
+      used="$used$tp "
+      map="${map:+$map,}${cc}=${tp}"
+    done < "$LOCFILE"
+    prev=$(awk '$1=="warp-tcp" {print $2; exit}' "$XUI_PORTS" 2>/dev/null || true)
+    tp=${prev:-2055}
+    while echo "$used" | grep -q " $tp "; do tp=$((tp + 1)); done
+    map="${map:+$map,}WARP=${tp}"
+  fi
+  [ -n "$map" ] || { warn "No countries installed. Install some first. / کشوری نصب نشده."; return 1; }
+
+  log ""
+  log "Plan / برنامه:"
+  log "  domain          : $domain"
+  log "  CDN/nginx port  : $cport  (TLS, path routing)"
+  log "  server IP (TCP) : $ip"
+  log "  TCP ports (CC=port): $map"
+  log "  WebSocket       : 127.0.0.1:<internal 20000+> behind nginx, unique path per country"
+  log "  The old country inbounds made by this script are REPLACED (the WebSocket paths are kept); your own inbounds are not touched."
+  log "  اینباندهای قبلی کشورها که این اسکریپت ساخته جایگزین می‌شوند (مسیر WS حفظ می‌شود)؛ اینباندهای خودت دست نمی‌خورد."
+  log ""
+
+  MUX_DOMAIN=$domain
+  run_xui_automation "$map" "$XUI_TEMPLATE_PORT" || { MUX_DOMAIN=""; return 1; }
+  if ! mux_nginx_apply "$domain" "$CDN_CERT" "$CDN_KEY" "$cport"; then
+    warn "x-ui inbounds are written, but nginx was NOT configured. Fix the problem above and run again:  multi cdn $domain --mux"
+    MUX_DOMAIN=""
+    return 1
+  fi
+  MUX_DOMAIN=""
+  mux_summary "$domain" "$cport" "$ip"
+}
+
+mux_summary() {
+  local domain=$1 cport=$2 ip=$3
+  log ""
+  log "================================================================"
+  ok "Done / انجام شد"
+  log "  WebSocket (CDN):  address ${domain}  port ${cport}  TLS  SNI/Host ${domain}  path = per-country (see the panel link)"
+  log "  TCP (direct)   :  address ${ip}  port = per-country  TLS (SNI ${domain})"
+  log ""
+  log "In your CDN panel (Arvan) you must:"
+  log "  1) DNS: record  ${domain}  (type A)  ->  ${ip}  with the CLOUD / proxy icon ON"
+  log "  2) CDN settings: enable WebSocket support"
+  log "  3) HTTPS port ${cport} must be one the CDN proxies ($MUX_SUPPORTED_PORTS)"
+  log "  4) TLS mode to the origin: HTTPS (Full); the origin certificate is the one for ${domain}"
+  log "در پنل آروان: ۱) رکورد A دامنه به ${ip} با ابر نارنجی/روشن  ۲) فعال‌کردن WebSocket  ۳) پورت ${cport} از پورت‌های مجاز CDN  ۴) ارتباط با سرور مبدأ: HTTPS"
+  log "================================================================"
+}
+
+menu_cdn() {
+  local c
+  log ""
+  log "  1) All countries through the CDN on ONE port (nginx path routing)  — recommended"
+  log "     همه کشورها از CDN روی یک پورت (nginx) — پیشنهادی"
+  log "  2) Only add TLS + domain to the existing inbounds (simple)"
+  log "     فقط TLS و دامنه روی اینباندهای فعلی (ساده)"
+  log "  0) Back / بازگشت"
+  read -r -p "Your choice [0-2]: " c || c=0
+  case "$c" in
+    1) cdn_mux "" ;;
+    2) cdn_enable "" ;;
+    *) return 0 ;;
+  esac
+}
+
 cdn_enable() {
   local domain=${1:-} ans choice scope
   need_root
@@ -2196,51 +2688,11 @@ cdn_enable() {
   fi
 
   # --- certificate ---------------------------------------------------------
-  local cert="$CDN_CERT" key="$CDN_KEY"
-  if [ -z "$cert" ] || [ -z "$key" ]; then
-    local acme
-    acme=$(acme_bin)
-    choice=""
-    if [ -t 0 ] && [ "$ASSUME_YES" != 1 ]; then
-      log ""
-      log "---------- TLS certificate / گواهی TLS ----------"
-      log ""
-      if [ -n "$acme" ]; then
-        log "  1) Issue a new certificate automatically with acme.sh (port 80 must be free, domain must point to this server)"
-        log "     گرفتن خودکار گواهی با acme.sh (دامنه باید به همین سرور اشاره کند)"
-        log "  2) I already have a certificate + key files"
-        log "     گواهی و کلید را از قبل دارم"
-        read -r -p "Your choice [1-2] (Enter=1): " choice || choice=""
-        choice=${choice:-1}
-      else
-        log "acme.sh was not found, so please give existing certificate files."
-        log "acme.sh نصب نیست؛ مسیر فایل‌های گواهی و کلید را وارد کن."
-        choice=2
-      fi
-    else
-      if [ -n "$acme" ]; then choice=1; else choice=2; fi
-    fi
-    if [ "$choice" = 1 ]; then
-      if ! cdn_issue_cert "$domain"; then
-        warn "Certificate request FAILED. Nothing was changed. Check that $domain points to this server and port 80 is free."
-        warn "گرفتن گواهی ناموفق بود و هیچ تغییری اعمال نشد. مطمئن شو دامنه به آی‌پی همین سرور اشاره می‌کند و پورت 80 آزاد است."
-        return 1
-      fi
-      cert=$CDN_CERT; key=$CDN_KEY
-    else
-      if [ ! -t 0 ]; then
-        warn "Give --cert FILE and --key FILE. / مسیر گواهی و کلید را با --cert و --key بده."
-        return 1
-      fi
-      log ""
-      read -r -p "Certificate file (example: /etc/ssl/${domain}/fullchain.pem): " cert || cert=""
-      read -r -p "Private key file (example: /etc/ssl/${domain}/privkey.pem): " key || key=""
-    fi
-  fi
-  if ! cdn_check_cert_files "$cert" "$key"; then
+  if ! cdn_prepare_cert "$domain"; then
     warn "Nothing was changed. / هیچ تغییری اعمال نشد."
     return 1
   fi
+  local cert=$CDN_CERT key=$CDN_KEY
 
   # --- scope ---------------------------------------------------------------
   scope=$CDN_ONLY_CREATED
@@ -2359,6 +2811,8 @@ Options:
   --template-port N     For 'xui': clone TLS/protocol from this inbound port
   --cert FILE --key FILE  For 'cdn': existing certificate + key (otherwise acme.sh is offered)
   --created-only        For 'cdn': only inbounds created by this script (default: all)
+  --mux                 For 'cdn': ALL countries through the CDN on one port (nginx path routing, WebSocket + direct TCP)
+  --server-ip A.B.C.D   For 'cdn --mux': server public IPv4 for the direct TCP links (default: auto-detect)
   --cdn-port N          For 'cdn': public HTTPS port of the CDN used in client links (default 443)
   --help, -h            Show this help
 
@@ -2387,6 +2841,9 @@ parse_args() {
       --cert) CDN_CERT=${2:-}; shift 2 ;;
       --key) CDN_KEY=${2:-}; shift 2 ;;
       --created-only) CDN_ONLY_CREATED=1; shift ;;
+      --mux) CDN_MUX=1; shift ;;
+      --server-ip) CDN_SERVER_IP=${2:-}; shift 2 ;;
+      --server-ip=*) CDN_SERVER_IP=${1#--server-ip=}; shift ;;
       --cdn-port) CDN_PORT=${2:-443}; shift 2 ;;
       --cdn-port=*) CDN_PORT=${1#--cdn-port=}; shift ;;
       --template-port) XUI_TEMPLATE_PORT=${2:-}; shift 2 ;;
@@ -2547,7 +3004,7 @@ show_main_menu() {
   menu_item 5 "Add one country (show country list, pick one by one)"
   menu_item 6 "Recommended 11 countries"
   menu_item 7 "Status"
-  menu_item 8 "Enable CDN with domain ${C_DIM}(optional)"
+  menu_item 8 "Enable CDN with domain ${C_DIM}(optional, all countries over one port)"
   menu_item 9 "Exit"
   printf '%s\n' "${bar}========================================${C_RESET}"
   printf '%s\n' "${C_DIM}Tip: type  xui  to auto-add inbounds to the x-ui panel (optional).${C_RESET}"
@@ -2760,6 +3217,13 @@ uninstall_all() {
         "$UNIT_DIR/loc-watchdog.service" "$UNIT_DIR/loc-watchdog.timer" \
         "$WATCHDOG" "$LOGROTATE_FILE"
   rm -rf "${PSI_DIR:?}" "${CONF_DIR:?}"
+  if [ -f "$NGINX_CONF" ]; then
+    rm -f "$NGINX_CONF"
+    if [ -z "$PREFIX" ] && command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+      systemctl reload nginx >/dev/null 2>&1 || true
+    fi
+    log "Removed the nginx CDN config (nginx itself is kept). / تنظیم nginx مربوط به CDN حذف شد."
+  fi
   if [ -d "$WARP_DIR" ]; then
     if [ "$ASSUME_YES" = 1 ] || confirm "Also delete the WARP account files in $WARP_DIR? / فایل‌های اکانت WARP هم پاک شود؟"; then
       rm -rf "${WARP_DIR:?}"
@@ -2848,7 +3312,7 @@ main_menu() {
         status_cmd_with_ports
         read -r -p "Press Enter to go back... " _ || true
         ;;
-      8) cdn_enable "" || true ;;
+      8) menu_cdn || true ;;
       9|q|quit|exit) log "Bye. / خدانگهدار. (type 'multi' to come back)"; exit 0 ;;
       xui) menu_xui ;;
       "") ;;
@@ -2973,7 +3437,9 @@ main() {
         prompt_xui_map
       fi
       ;;
-    cdn) cdn_enable "${CMD_ARGS[0]:-}" ;;
+    cdn)
+      if [ "$CDN_MUX" = 1 ]; then cdn_mux "${CMD_ARGS[0]:-}"; else cdn_enable "${CMD_ARGS[0]:-}"; fi
+      ;;
     update) update_cmd ;;
     update-post) need_root; update_post ;;
     uninstall) uninstall_all ;;
