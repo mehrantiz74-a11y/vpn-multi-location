@@ -19,7 +19,7 @@ A numbered menu opens:
  1) Install
  2) Uninstall
  3) Update
- 4) All countries (18)
+ 4) All countries (28)
  5) Add one country (show country list, pick one by one)
  6) Recommended 11 countries
  7) Status
@@ -37,7 +37,7 @@ multi
 ## Non-interactive
 
 ```bash
-multi --all --yes                  # all 18 countries
+multi --all --yes                  # all 28 countries (every Psiphon region)
 multi --recommended --yes          # 11 recommended countries
 multi --countries DE,NL,US --yes --skip-xui
 multi add CH | multi remove JP | multi status | multi update | multi uninstall
@@ -50,6 +50,7 @@ multi cdn cdn.example.ir --mux     # all countries through the CDN on ONE port (
 
 | Component | Details |
 |---|---|
+| Countries | all 28 Psiphon regions: DE NL US GB FR SE DK IT BE CZ FI CH AT NO PL RO ES IE AU BR CA ID IN JP KR LT RS SG |
 | Psiphon per country | `psiphon@de` … SOCKS `127.0.0.1:400XX`, HTTP `127.0.0.1:410XX` |
 | WARP | Free wgcf account under `/root/warp`, local SOCKS `127.0.0.1:40100` |
 | Auto-IP watchdog | `/usr/local/sbin/loc-watchdog.sh`, runs every 3 minutes, log `/var/log/loc-watchdog.log` |

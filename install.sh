@@ -22,7 +22,7 @@
 #
 # Usage:
 #   sudo bash psiphon-multiloc-installer.sh            # interactive numbered menu
-#   sudo bash psiphon-multiloc-installer.sh --all --yes       # all 18 countries
+#   sudo bash psiphon-multiloc-installer.sh --all --yes       # all 28 countries
 #   sudo bash psiphon-multiloc-installer.sh --recommended --yes
 #   sudo bash psiphon-multiloc-installer.sh --countries DE,NL,US --yes --skip-xui
 #   sudo bash psiphon-multiloc-installer.sh add CH
@@ -35,7 +35,7 @@
 # =============================================================================
 set -euo pipefail
 
-VERSION="2.0.0"
+VERSION="2.1.0"
 export LANG="${LANG:-C.UTF-8}"
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 
@@ -114,10 +114,23 @@ PL|Poland|لهستان|🇵🇱|40015|41015|8|15443
 RO|Romania|رومانی|🇷🇴|40016|41016|8|16443
 ES|Spain|اسپانیا|🇪🇸|40017|41017|8|17443
 IE|Ireland|ایرلند|🇮🇪|40018|41018|8|18443
+AU|Australia|استرالیا|🇦🇺|40019|41019|1|19443
+BR|Brazil|برزیل|🇧🇷|40020|41020|2|20443
+CA|Canada|کانادا|🇨🇦|40021|41021|3|21443
+ID|Indonesia|اندونزی|🇮🇩|40022|41022|1|22443
+IN|India|هند|🇮🇳|40023|41023|1|23443
+JP|Japan|ژاپن|🇯🇵|40024|41024|1|25443
+KR|South Korea|کره جنوبی|🇰🇷|40025|41025|1|26443
+LT|Lithuania|لیتوانی|🇱🇹|40026|41026|6|27443
+RS|Serbia|صربستان|🇷🇸|40027|41027|6|28443
+SG|Singapore|سنگاپور|🇸🇬|40028|41028|1|29443
 CATALOG
   # Recommended default set (the 11 that were proven useful).
   RECOMMENDED=(DE NL US GB FR SE DK IT BE CZ FI)
-  MORE=(CH AT NO PL RO ES IE)
+  # Every other Psiphon egress region (Psiphon's live list, checked Dec 2026: 28 regions).
+  # Far regions (AU BR ID IN JP KR SG) have high latency from Europe, so their speed
+  # thresholds are low; KR is sometimes missing from Psiphon's list (the watchdog backs off).
+  MORE=(CH AT NO PL RO ES IE AU BR CA ID IN JP KR LT RS SG)
 }
 
 log()  { printf '%s\n' "$*"; }
@@ -225,26 +238,30 @@ ensure_ports_for() {
       return 0
     fi
   fi
-  if [ -n "${CC_SOCKS[$cc]:-}" ]; then
-    return 0
-  fi
-  local s=40019 h=41019 used
-  used="$(awk 'NF && $1 !~ /^#/ {print $2"\n"$3}' "$LOCFILE" 2>/dev/null || true)"
+  local used
+  used="$(awk 'NF && $1 !~ /^#/ {print $2; print $3}' "$LOCFILE" 2>/dev/null || true)"
   used="$used $WARP_SOCKS_PORT"
-  while echo "$used" | grep -qw "$s"; do
+  if [ -n "${CC_SOCKS[$cc]:-}" ]; then
+    # catalog ports, unless an older install already gave them to another country
+    if ! echo "$used" | grep -qw -e "${CC_SOCKS[$cc]}" -e "${CC_HTTP[$cc]}"; then
+      return 0
+    fi
+    warn "Catalog port ${CC_SOCKS[$cc]} for $cc is already used here; picking a free one."
+  fi
+  # free pair after the catalog range (40001-40028 / 41001-41028)
+  local s=40029 h=41029
+  while echo "$used" | grep -qw -e "$s" -e "$h" || [ "$s" = "$WARP_SOCKS_PORT" ]; do
     s=$((s + 1))
     h=$((h + 1))
-    # never collide with the WARP test port
-    if [ "$s" = "$WARP_SOCKS_PORT" ]; then s=$((s + 1)); h=$((h + 1)); fi
   done
   CC_SOCKS["$cc"]=$s
   CC_HTTP["$cc"]=$h
   CC_GOOD["$cc"]=${CC_GOOD[$cc]:-8}
   CC_NAME_EN["$cc"]=${CC_NAME_EN[$cc]:-$cc}
   CC_FLAG["$cc"]=${CC_FLAG[$cc]:-}
-  # next suggested public port (20xxx-ish), unused by catalog
+  # suggested public port outside the catalog's (2083, 2443..29443) and below 32768
   if [ -z "${CC_SUGGESTED[$cc]:-}" ]; then
-    CC_SUGGESTED["$cc"]=$((19443 + (s - 40019) * 1000))
+    CC_SUGGESTED["$cc"]=$((30443 + (s - 40029) * 100))
   fi
 }
 
@@ -713,122 +730,185 @@ install_watchdog() {
 #!/bin/bash
 # Location watchdog for Psiphon exits + WARP
 # Installed by psiphon-multiloc-installer.sh
-# Runs from loc-watchdog.timer. Log: /var/log/loc-watchdog.log (local time)
+# Runs from loc-watchdog.timer every 3 minutes. Log: /var/log/loc-watchdog.log (local time)
+#   loc-watchdog.sh pick de     -> pick a new (faster) server for one country now
 set -u
 LOG=/var/log/loc-watchdog.log
 ST=/var/lib/loc-watchdog; mkdir -p "$ST"
 LOCFILE=/etc/psiphon-multiloc/locations.conf
-# name:socksport:country:goodMbps (below goodMbps for 3 speed checks -> re-pick a faster server)
+# name:socksport:country:goodMbps (read from locations.conf, so every installed country is watched)
 LOCS=""
 if [ -f "$LOCFILE" ]; then
   while read -r n p _h cc gm _rest; do
     case "${n:-}" in ''|\#*) continue ;; esac
-    LOCS="${LOCS}${n}:${p}:${cc}:${gm} "
+    case "${p:-}" in ''|*[!0-9]*) continue ;; esac
+    case "${gm:-}" in ''|*[!0-9]*) gm=8 ;; esac
+    [ "$gm" -lt 1 ] && gm=1
+    LOCS="${LOCS}${n}:${p}:${cc:-$n}:${gm} "
   done < "$LOCFILE"
 fi
 WARP_PORT=40100
-MIN_BPS=${MIN_BPS:-375000}        # 3 Mbps: below this = "slow" (counts as failure)
-SPEED_EVERY=3                      # speed test every Nth run (~9 min); connectivity every run
-FAILS_TO_HEAL=2
-COOLDOWN=360                       # min seconds between heals of one location (slowness only)
-MAX_HEALS_HOUR=6
+MIN_BPS=${MIN_BPS:-375000}        # 3 Mbps: WARP "slow" log line only
+SPEED_EVERY=3                      # each country gets a speed test every 3rd run (~9 min), staggered
+LOW_TO_HEAL=3                      # this many low speed tests in a row -> look for a faster server
+FAILS_TO_HEAL=2                    # this many failed connectivity checks in a row (~6 min) -> new server
+COOLDOWN=360                       # min seconds between two slowness heals of one country
+SOFT_BACKOFF=3600                  # after a slowness heal found nothing faster: no slowness heal for 1 h
+MAX_HEALS_HOUR=6                   # per country
+MAX_HEALS_RUN=4                    # Psiphon heals started (in parallel) per run
 ATTEMPTS=3
 URL204=https://www.gstatic.com/generate_204
+NET_URLS="https://www.gstatic.com/generate_204 https://cp.cloudflare.com/generate_204 http://cp.cloudflare.com/generate_204"
 DL='https://speed.cloudflare.com/__down?bytes=2000000'
 ENDPOINTS="162.159.192.1:2408 162.159.195.1:2408 188.114.96.1:2408 162.159.192.1:4500"
-WARP_CFG=/root/warp/xray.json
-WARP_WGCF=/root/warp/wgcf
 XUI_DB=/etc/x-ui/x-ui.db
+REREG_GAP=21600                    # at most one new WARP account per 6 hours
+XUI_RESTART_GAP=3600               # legacy WARP path: restart x-ui at most once per hour
 
-log(){ echo "$(date '+%F %T %Z') $*" >> "$LOG"; }
-get(){ cat "$ST/$1" 2>/dev/null || echo "${2:-0}"; }
+log(){ local l; l="$(date '+%F %T %Z') $*"; echo "$l" >> "$LOG"; [ -t 1 ] && echo "$l"; return 0; }
+get(){ local v; v=$(cat "$ST/$1" 2>/dev/null); case "$v" in ''|*[!0-9]*) echo "${2:-0}" ;; *) echo "$v" ;; esac; }
 put(){ echo "$2" > "$ST/$1"; }
 now=$(date +%s)
 
-exec 9>/run/loc-watchdog.lock; flock -n 9 || exit 0
+exec 9>/run/loc-watchdog.lock
+if [ "${1:-}" = pick ]; then
+  flock -n 9 || { echo "A check is running; waiting for it to finish..."; flock -w 1200 9 || { echo "still busy, try again later"; exit 1; }; }
+else
+  flock -n 9 || exit 0
+fi
 # never interfere with acme.sh renewal (it may stop x-ui to free port 80) or a manual stop
 if systemctl cat x-ui.service >/dev/null 2>&1; then
   systemctl is-active -q x-ui || { log "skip: x-ui not active"; exit 0; }
 fi
 pgrep -f acme.sh >/dev/null && { log "skip: acme.sh running"; exit 0; }
 
-run=$(( $(get runcount) + 1 )); put runcount $run
-dospeed=$(( run % SPEED_EVERY == 0 ))
-
-probe(){ # port -> prints "ok|fail|slow <bps>"
-  local p=$1 c s
-  c=$(curl -s -m 8 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:$p $URL204)
-  [ "$c" = 204 ] || c=$(curl -s -m 8 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:$p $URL204)
-  [ "$c" = 204 ] || { echo "fail 0"; return; }
-  if [ "${2:-0}" = 1 ]; then
-    s=$(curl -s -m 20 -o /dev/null -w '%{speed_download}' --socks5-hostname 127.0.0.1:$p "$DL"); s=${s%.*}
-    [ "${s:-0}" -lt $MIN_BPS ] && { echo "slow $s"; return; }
-    echo "ok $s"; return
-  fi
-  echo "ok -"
+conn(){ # port -> success if a 204 comes back through the SOCKS port (2 tries)
+  local c
+  c=$(curl -s -m 8 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:$1 $URL204)
+  [ "$c" = 204 ] || { sleep 2; c=$(curl -s -m 8 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:$1 $URL204); }
+  [ "$c" = 204 ]
 }
+speed(){ # port -> bytes/s (0 on error)
+  local s; s=$(curl -s -m 20 -o /dev/null -w '%{speed_download}' --socks5-hostname 127.0.0.1:$1 "$DL"); s=${s%.*}
+  case "$s" in ''|*[!0-9]*) s=0 ;; esac; echo "$s"
+}
+net_ok(){ local u; for u in $NET_URLS; do [ "$(curl -s -m 6 -o /dev/null -w '%{http_code}' "$u")" = 204 ] && return 0; done; return 1; }
 exitinfo(){ curl -s -m 10 --socks5-hostname 127.0.0.1:$1 'http://ip-api.com/line/?fields=countryCode,query' | tr '\n' ' '; }
+cc_ok(){ # port CC -> success if the exit is in CC (ip-api, then Cloudflare as a second opinion)
+  local a b
+  a=$(curl -s -m 10 --socks5-hostname 127.0.0.1:$1 'http://ip-api.com/line/?fields=countryCode' | head -n1 | tr -dc 'A-Z')
+  [ "$a" = "$2" ] && return 0
+  b=$(curl -s -m 10 --socks5-hostname 127.0.0.1:$1 https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^loc=//p' | tr -dc 'A-Z')
+  [ "$b" = "$2" ] && return 0
+  # both geo services unreachable: cannot tell, do not throw away a working tunnel
+  [ -z "$a" ] && [ -z "$b" ] && return 0
+  CC_SEEN="ip-api=${a:-?} cloudflare=${b:-?}"; return 1
+}
 mbps(){ awk -v b=${1:-0} 'BEGIN{printf "%.1f", b*8/1e6}'; }
 
-allow_heal(){ # name [hard]  -- hard outages (no connectivity) skip the cooldown, hourly cap still applies
-  local n=$1 hard=${2:-} last hist
-  last=$(get "lastheal_$n"); [ -z "$hard" ] && [ "$(get healfail_$n)" = 0 ] && [ $((now-last)) -lt $COOLDOWN ] && { log "$n: heal skipped (cooldown)"; return 1; }
+allow_heal(){ # name kind(hard|soft)  -- also records the heal in the hourly history
+  local n=$1 kind=$2 hist
+  if [ "$kind" = hard ]; then
+    [ "$now" -lt "$(get nexthard_$n)" ] && { log "$n: heal postponed until $(date -d @"$(get nexthard_$n)" '+%T') (earlier heals found no server; the region may be temporarily missing in Psiphon)"; return 1; }
+  else
+    [ $((now - $(get lastheal_$n))) -lt $COOLDOWN ] && { log "$n: heal skipped (cooldown)"; return 1; }
+    [ "$now" -lt "$(get softblock_$n)" ] && { log "$n: slowness heal paused until $(date -d @"$(get softblock_$n)" '+%T') (last search found nothing faster)"; return 1; }
+  fi
   hist=$(awk -v t=$((now-3600)) '$1>t' "$ST/heals_$n" 2>/dev/null | wc -l)
   [ "$hist" -ge $MAX_HEALS_HOUR ] && { log "$n: heal skipped (max $MAX_HEALS_HOUR/hour reached)"; return 1; }
   echo $now >> "$ST/heals_$n"; tail -n 50 "$ST/heals_$n" > "$ST/heals_$n.t" && mv "$ST/heals_$n.t" "$ST/heals_$n"
   put "lastheal_$n" $now; return 0
 }
 
-heal_psi(){ # name port CC reason goodBps
+heal_psi(){ # name port CC reason goodBps kind(hard|soft|manual)
   # Each attempt: stop, wipe the cached server data, start fresh, verify country + speed.
   # The instance is never restarted again after a good attempt (restarting with the cached
   # datastore could leave some countries, e.g. IT, unable to reconnect).
-  local GOOD_BPS=$5 n=$1 p=$2 cc=$3 why=$4 d=/opt/psiphon/$1 ds=/opt/psiphon/$1/ca.psiphon.PsiphonTunnel.tunnel-core/datastore
-  local old i ok info got s t done=0
+  local n=$1 p=$2 cc=$3 why=$4 GOOD_BPS=$5 kind=$6 d=/opt/psiphon/$1 ds=/opt/psiphon/$1/ca.psiphon.PsiphonTunnel.tunnel-core/datastore
+  local old i ok info s t done=0 floor hf wait_s
+  floor=$((GOOD_BPS / 2)); [ "$kind" = manual ] && floor=$((GOOD_BPS / 3))
   old=$(exitinfo $p); log "$n: HEAL start ($why) old exit: ${old:-unreachable}"
   for i in $(seq 1 $ATTEMPTS); do
     systemctl stop psiphon@$n; rm -rf "$ds"; systemctl start psiphon@$n
     ok=0; for t in $(seq 1 18); do sleep 5
       [ "$(curl -s -m 6 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:$p $URL204)" = 204 ] && { ok=1; break; }; done
     [ $ok = 1 ] || { log "$n: attempt $i: no tunnel after 90s"; continue; }
-    info=$(exitinfo $p); got=${info%% *}
-    [ "$got" = "$cc" ] || { log "$n: attempt $i: wrong country '$info'"; continue; }
-    s=$(curl -s -m 20 -o /dev/null -w '%{speed_download}' --socks5-hostname 127.0.0.1:$p "$DL"); s=${s%.*}; s=${s:-0}
-    log "$n: attempt $i: exit $info speed $(mbps $s) Mbps"
-    if [ "$s" -ge $GOOD_BPS ] || { [ $i = $ATTEMPTS ] && [ "$s" -ge $MIN_BPS ]; }; then done=1; break; fi
+    CC_SEEN=""
+    cc_ok $p $cc || { log "$n: attempt $i: wrong country ($CC_SEEN)"; continue; }
+    s=$(speed $p)
+    log "$n: attempt $i: exit $(exitinfo $p)speed $(mbps $s) Mbps"
+    if [ "$s" -ge $GOOD_BPS ] || { [ $i = $ATTEMPTS ] && [ "$s" -ge $floor ]; }; then done=1; break; fi
   done
   # stability check: the tunnel must still work 20s later
   if [ $done = 1 ]; then sleep 20
-    if [ "$(curl -s -m 8 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:$p $URL204)" = 204 ]; then
-      info=$(exitinfo $p); log "$n: HEAL done, exit now: ${info:-?}"; put "fails_$n" 0; put "slow_$n" 0; put "healfail_$n" 0
+    if conn $p; then
+      info=$(exitinfo $p); log "$n: HEAL done, exit now: ${info:-?}"
+      put "fails_$n" 0; put "slow_$n" 0; put "hardfail_$n" 0; put "nexthard_$n" 0
     else done=0; fi
   fi
   if [ $done = 0 ]; then
-    log "$n: HEAL FAILED (no stable working server in $ATTEMPTS tries); retrying next run"
-    put "healfail_$n" 1; put "lastheal_$n" 0
+    case "$kind" in
+      hard)
+        hf=$(( $(get hardfail_$n) + 1 )); put "hardfail_$n" $hf
+        case $hf in 1) wait_s=0 ;; 2) wait_s=900 ;; 3) wait_s=1800 ;; *) wait_s=3600 ;; esac
+        put "nexthard_$n" $(( $(date +%s) + wait_s ))
+        log "$n: HEAL FAILED (no working server in $ATTEMPTS tries, #$hf); next heal in $((wait_s/60)) min (Psiphon keeps retrying by itself meanwhile)" ;;
+      soft)
+        put "slow_$n" 0; put "softblock_$n" $(( $(date +%s) + SOFT_BACKOFF ))
+        log "$n: HEAL found nothing faster; keeping the current server, next slowness heal in $((SOFT_BACKOFF/60)) min" ;;
+      *) log "$n: manual pick found no better server in $ATTEMPTS tries" ;;
+    esac
   fi
-  chown -R psiphon:psiphon $d
+  chown -R psiphon:psiphon $d 2>/dev/null
 }
 
 if [ "${1:-}" = pick ]; then  # manual: loc-watchdog.sh pick <name>  -> re-pick best server now
-  for e in $LOCS; do IFS=: read n p cc gm <<< "$e"; [ "$n" = "$2" ] && { now=$(date +%s); heal_psi $n $p $cc "manual pick" $((gm*125000*3)); exit 0; }; done
+  for e in $LOCS; do IFS=: read -r n p cc gm <<< "$e"; [ "$n" = "${2:-}" ] && { now=$(date +%s); heal_psi $n $p $cc "manual pick" $((gm*125000*3)) manual; exit 0; }; done
   echo "unknown location (use lowercase country code, e.g. de nl us)"; exit 1; fi
-for e in $LOCS; do
-  IFS=: read n p cc gm <<< "$e"; GOOD_BPS=$((gm*125000))
-  read r s <<< "$(probe $p $dospeed)"
+
+run=$(( $(get runcount) + 1 )); put runcount $run
+
+# The server itself offline? Then every exit fails and healing would only make it worse.
+if ! net_ok; then log "skip: this server has no direct internet right now (nothing restarted)"; exit 0; fi
+
+# ---- Psiphon exits ----
+# 1) connectivity of every country, in parallel (fast even with 28 countries)
+read -r -a ARR <<< "$LOCS"; N=${#ARR[@]}
+rm -f "$ST"/probe_*
+for e in "${ARR[@]}"; do
+  IFS=: read -r n p cc gm <<< "$e"
+  ( if conn $p; then echo ok; else echo fail; fi > "$ST/probe_$n" ) &
+done
+wait
+# 2) per country: counters, staggered speed tests (one at a time), heal queue.
+#    The start position rotates each run so no country waits forever when heals are capped.
+QN=(); QP=(); QC=(); QW=(); QG=(); QK=(); nfail=0
+for ((j=0; j<N; j++)); do
+  o=$(( (j + run) % N )); IFS=: read -r n p cc gm <<< "${ARR[$o]}"; GOOD_BPS=$((gm*125000)); why=""; kind=""
+  r=$(cat "$ST/probe_$n" 2>/dev/null); rm -f "$ST/probe_$n"
   if [ "$r" = ok ]; then
-    put "fails_$n" 0
-    if [ "$s" != "-" ]; then
-      if [ "$s" -lt $GOOD_BPS ]; then k=$(( $(get slow_$n) + 1 )); put "slow_$n" $k; log "$n: ok but only $(mbps $s) Mbps (low #$k)"
-        [ $k -ge 3 ] && allow_heal $n && heal_psi $n $p $cc "throughput $(mbps $s) Mbps < $gm for 3 checks" $GOOD_BPS
+    put "fails_$n" 0; put "hardfail_$n" 0; put "nexthard_$n" 0
+    if [ $(( (run + o) % SPEED_EVERY )) = 0 ]; then
+      s=$(speed $p)
+      if [ "$s" -lt $GOOD_BPS ]; then k=$(( $(get slow_$n) + 1 )); put "slow_$n" $k; log "$n: ok but only $(mbps $s) Mbps (< $gm, low #$k)"
+        [ $k -ge $LOW_TO_HEAL ] && { why="throughput $(mbps $s) Mbps < $gm for $k checks"; kind=soft; }
       else put "slow_$n" 0; fi
     fi
   else
+    nfail=$((nfail + 1))
     f=$(( $(get fails_$n) + 1 )); put "fails_$n" $f
-    log "$n: $r (#$f) ${s:+$(mbps $s) Mbps}"
-    hard=""; [ "$r" = fail ] && hard=hard
-    [ $f -ge $FAILS_TO_HEAL ] && allow_heal $n $hard && heal_psi $n $p $cc "$r x$f" $GOOD_BPS
+    log "$n: fail (#$f)"
+    [ $f -ge $FAILS_TO_HEAL ] && { why="no connectivity x$f"; kind=hard; }
   fi
+  if [ -n "$kind" ]; then
+    if [ ${#QN[@]} -ge $MAX_HEALS_RUN ]; then log "$n: heal deferred to next run (max $MAX_HEALS_RUN heals per run)"
+    elif allow_heal $n $kind; then QN+=("$n"); QP+=("$p"); QC+=("$cc"); QW+=("$why"); QG+=("$GOOD_BPS"); QK+=("$kind"); fi
+  fi
+done
+[ $N -ge 4 ] && [ $nfail -eq $N ] && log "warning: all $N countries failed at once (Psiphon network problem or blocked egress?)"
+# 3) heals run in the background, in parallel (each can take a few minutes)
+for ((q=0; q<${#QN[@]}; q++)); do
+  heal_psi "${QN[$q]}" "${QP[$q]}" "${QC[$q]}" "${QW[$q]}" "${QG[$q]}" "${QK[$q]}" &
 done
 
 # ---- WARP (local socks 127.0.0.1:40100) ----
@@ -837,7 +917,7 @@ has_warp_socks(){ systemctl cat warp-socks.service >/dev/null 2>&1 && systemctl 
 has_xui_db(){ [ -f "$XUI_DB" ]; }
 warp_ok(){ [ "$(curl -s -m 8 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:$WARP_PORT $URL204)" = 204 ]; }
 warp_restart_local(){ systemctl restart warp-socks; sleep 10; }
-xui_restart(){ systemctl restart x-ui; sleep 10; }
+xui_restart(){ systemctl restart x-ui; put lastxuirestart $(date +%s); sleep 10; }
 
 set_warp_local(){ # endpoint [newprofile]
 python3 - "$@" <<'PY'
@@ -853,7 +933,7 @@ if len(sys.argv)>2:
     st['peers'][0]['publicKey']=re.search(r'PublicKey = (\S+)',p).group(1)
     st['address']=[a.strip() for a in re.search(r'Address = (.+)',p).group(1).split(',')]
     st['reserved']=list(base64.b64decode(r['config']['client_id']))
-json.dump(d, open(cfg,'w'), indent=2)
+tmp=cfg+'.tmp'; json.dump(d, open(tmp,'w'), indent=2); os.chmod(tmp,0o600); os.replace(tmp,cfg)
 PY
 }
 tpl_set_warp(){ # endpoint [newprofile]  -- writes into x-ui's xrayTemplateConfig (legacy path)
@@ -884,22 +964,28 @@ if len(sys.argv)>2:
 db.execute("update settings set value=? where key='xrayTemplateConfig'",(json.dumps(d,indent=2),)); db.commit()
 PY
 }
-warp_rereg(){
+warp_rereg(){ # prints the new account dir; at most one new account per REREG_GAP
+  local last; last=$(get warp_lastrereg)
+  [ $(( $(date +%s) - last )) -lt $REREG_GAP ] && { log "warp: new account skipped (one was made less than $((REREG_GAP/3600)) h ago)"; return 1; }
+  put warp_lastrereg $(date +%s)
   local D=/root/warp/acct-$(date +%Y%m%d%H%M); mkdir -p $D && cd $D || return 1
   local BIN=/root/warp/wgcf
   [ -x "$BIN" ] || return 1
   "$BIN" register --accept-tos >/dev/null 2>&1 && "$BIN" generate >/dev/null 2>&1 || { log "warp: wgcf register failed"; return 1; }
   local ID TOK; ID=$(grep device_id wgcf-account.toml | cut -d"'" -f2); TOK=$(grep access_token wgcf-account.toml | cut -d"'" -f2)
   curl -s -m 20 -H "Authorization: Bearer $TOK" -H 'CF-Client-Version: a-6.30-3596' "https://api.cloudflareclient.com/v0a4005/reg/$ID" > reg.json
-  chmod 600 $D/*; echo $D
+  chmod 600 $D/*
+  grep -q client_id reg.json || { log "warp: could not read the new account details"; return 1; }
+  # keep only the 3 newest extra accounts
+  ls -1dt /root/warp/acct-* 2>/dev/null | tail -n +4 | xargs -r rm -rf
+  echo $D
 }
 
 if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE '[:.]'"$WARP_PORT"'$'; then
   [ $((run % 20)) = 0 ] && log "warp: nothing listening on 127.0.0.1:$WARP_PORT (skipped)"
-else
-if warp_ok; then put fails_warp 0; put warpstage 0
-  if [ $dospeed = 1 ]; then s=$(curl -s -m 20 -o /dev/null -w '%{speed_download}' --socks5-hostname 127.0.0.1:$WARP_PORT "$DL"); s=${s%.*}
-    [ "${s:-0}" -lt $MIN_BPS ] && log "warp: slow $(mbps $s) Mbps"; fi
+elif warp_ok; then put fails_warp 0; put warpstage 0
+  if [ $(( run % SPEED_EVERY )) = 0 ]; then s=$(speed $WARP_PORT)
+    [ "$s" -lt $MIN_BPS ] && log "warp: slow $(mbps $s) Mbps"; fi
 else
   f=$(( $(get fails_warp) + 1 )); put fails_warp $f; log "warp: fail (#$f)"
   if [ $f -ge $FAILS_TO_HEAL ] && allow_heal warp hard; then
@@ -909,24 +995,29 @@ else
       elif [ "$stage" -lt 4 ]; then i=$(get warp_ep 0); i=$(( (i+1) % 4 )); put warp_ep $i
         ep=$(echo $ENDPOINTS | cut -d' ' -f$((i+1))); log "warp: HEAL stage2 switch endpoint -> $ep"
         set_warp_local $ep; warp_restart_local
-      else D=$(warp_rereg) && { log "warp: HEAL stage3 new WARP account $D"; set_warp_local $(echo $ENDPOINTS | cut -d' ' -f1) $D; warp_restart_local; }
+      elif D=$(warp_rereg); then log "warp: HEAL stage3 new WARP account $D"; set_warp_local $(echo $ENDPOINTS | cut -d' ' -f1) $D; warp_restart_local
+      else log "warp: HEAL stage3 restart warp-socks"; warp_restart_local
       fi
     elif has_xui_db; then
-      if [ "$stage" -lt 1 ]; then log "warp: HEAL stage1 restart x-ui"; xui_restart
+      if [ $(( $(date +%s) - $(get lastxuirestart) )) -lt $XUI_RESTART_GAP ]; then
+        log "warp: x-ui was restarted less than $((XUI_RESTART_GAP/60)) min ago; not restarting it again (would drop all users)"
+        stage=$((stage - 1))
+      elif [ "$stage" -lt 1 ]; then log "warp: HEAL stage1 restart x-ui"; xui_restart
       elif [ "$stage" -lt 4 ]; then i=$(get warp_ep 0); i=$(( (i+1) % 4 )); put warp_ep $i
         ep=$(echo $ENDPOINTS | cut -d' ' -f$((i+1))); log "warp: HEAL stage2 switch endpoint -> $ep"; tpl_set_warp $ep; xui_restart
-      else D=$(warp_rereg) && { log "warp: HEAL stage3 new WARP account $D"; tpl_set_warp $(echo $ENDPOINTS | cut -d' ' -f1) $D; xui_restart; }
+      elif D=$(warp_rereg); then log "warp: HEAL stage3 new WARP account $D"; tpl_set_warp $(echo $ENDPOINTS | cut -d' ' -f1) $D; xui_restart
       fi
     else
       log "warp: failing but no warp-socks / x-ui heal path is available"
     fi
+    [ "$stage" -lt 0 ] && stage=5
     put warpstage $(( (stage + 1) % 6 ))
     if warp_ok; then log "warp: HEAL ok, exit $(exitinfo $WARP_PORT)"; put fails_warp 0; put warpstage 0; else log "warp: still failing after stage $stage"; fi
   fi
 fi
-fi
 
-[ $((run % 20)) = 0 ] && log "heartbeat: run $run, mem $(free -m | awk '/Mem/{print $3"/"$2" MB used"}')"
+wait   # background Psiphon heals
+[ $((run % 20)) = 0 ] && log "heartbeat: run $run, $N countries, mem $(free -m | awk '/Mem/{print $3"/"$2" MB used"}')"
 exit 0
 WATCHDOG
   chmod 755 "$WATCHDOG"
@@ -940,7 +1031,7 @@ After=network-online.target x-ui.service warp-socks.service
 Type=oneshot
 ExecStart=/usr/local/sbin/loc-watchdog.sh
 Nice=10
-TimeoutStartSec=900
+TimeoutStartSec=1200
 UNIT
 
   cat > "$UNIT_DIR/loc-watchdog.timer" <<'UNIT'
@@ -1093,6 +1184,8 @@ print_port_table() {
   log "  WARP=2054  DE=2083  NL=8443  US=2443  GB=3443  FR=4443"
   log "  SE=5443    DK=6443  IT=7443  BE=9443  CZ=10443 FI=11443"
   log "  CH=12443   AT=13443 NO=14443 PL=15443 RO=16443 ES=17443  IE=18443"
+  log "  AU=19443   BR=20443 CA=21443 ID=22443 IN=23443 JP=25443  KR=26443"
+  log "  LT=27443   RS=28443 SG=29443"
   log "(2053 is the default x-ui PANEL port, so WARP uses 2054.)"
   if [ -f "$EXAMPLE_JSON" ]; then
     log ""
@@ -1322,6 +1415,10 @@ NAMES = {
     "CZ": ("Czechia", "🇨🇿"), "FI": ("Finland", "🇫🇮"), "CH": ("Switzerland", "🇨🇭"),
     "AT": ("Austria", "🇦🇹"), "NO": ("Norway", "🇳🇴"), "PL": ("Poland", "🇵🇱"),
     "RO": ("Romania", "🇷🇴"), "ES": ("Spain", "🇪🇸"), "IE": ("Ireland", "🇮🇪"),
+    "AU": ("Australia", "🇦🇺"), "BR": ("Brazil", "🇧🇷"), "CA": ("Canada", "🇨🇦"),
+    "ID": ("Indonesia", "🇮🇩"), "IN": ("India", "🇮🇳"), "JP": ("Japan", "🇯🇵"),
+    "KR": ("South Korea", "🇰🇷"), "LT": ("Lithuania", "🇱🇹"), "RS": ("Serbia", "🇷🇸"),
+    "SG": ("Singapore", "🇸🇬"),
     "WARP": ("WARP (Cloudflare)", "🌐"),
 }
 NAME_TO_CC = {}
@@ -1330,8 +1427,9 @@ for _cc, (en, _f) in NAMES.items():
     NAME_TO_CC[en.lower().split()[0]] = _cc
 NAME_TO_CC.update({
     "uk": "GB", "usa": "US", "america": "US", "deutschland": "DE", "holland": "NL",
-    "warp": "WARP", "cloudflare": "WARP",
+    "warp": "WARP", "cloudflare": "WARP", "korea": "KR",
 })
+NAME_TO_CC.pop("south", None)   # "south" alone is ambiguous
 
 MODES = {}
 
@@ -1689,7 +1787,7 @@ if MUX:
         if mode in ("cdn", "both"):
             key = cc.lower()
             wp = prev_ports.get(key)
-            if wp is not None and MUX_BASE <= wp < MUX_BASE + 10000 and wp not in reserved:
+            if wp is not None and MUX_BASE <= wp < MUX_BASE + 400 and wp not in reserved:   # 20000-20399: never a suggested public port
                 reserved.add(wp)
             else:
                 wp = next_free(MUX_BASE)
@@ -2384,7 +2482,7 @@ cdn_prepare_cert() {
 # ---------------------------------------------------------------------------
 # CDN multiplex mode: ALL countries over WebSocket through ONE CDN port.
 # A CDN (Arvan, Cloudflare) proxies only a few HTTPS ports and forwards
-# client:PORT -> origin:SAME PORT, so 18 countries cannot have 18 CDN ports.
+# client:PORT -> origin:SAME PORT, so 28 countries cannot have 28 CDN ports.
 # Fix: nginx listens on ONE supported port (default 443), terminates TLS with
 # your domain certificate, and routes by WebSocket PATH to every country's
 # xray inbound (which listens only on 127.0.0.1). Plain TCP inbounds stay
@@ -2930,7 +3028,7 @@ Interactive menu (recommended):
   sudo bash <(curl -Ls https://raw.githubusercontent.com/mehrantiz74-a11y/vpn-multi-location/main/install.sh)   # first run
 
 Non-interactive:
-  sudo multi --all --yes                         # all 18 countries, no prompts
+  sudo multi --all --yes                         # all 28 countries, no prompts
   sudo multi --recommended --yes                 # the 11 recommended countries
   sudo multi --countries DE,NL,US --yes --skip-xui
   sudo multi add CH                              # add one country later
@@ -2946,7 +3044,7 @@ Non-interactive:
   #   --map 'DE=2083' = WS on 2083 + TCP on the next free port;  'DE=2083:12083' = explicit TCP port;  'DE=2083:0' = no TCP
 
 Options:
-  --all                 Select all 18 countries
+  --all                 Select all 28 countries (every Psiphon region)
   --recommended         Select the 11 recommended countries
   --no-tcp              For 'xui': create only the WebSocket inbound per country (no plain TCP one)
   --countries LIST      Comma-separated codes, e.g. DE,NL,US,GB
@@ -3160,7 +3258,7 @@ show_main_menu() {
   menu_item 1 "Install"
   menu_item 2 "Uninstall"
   menu_item 3 "Update"
-  menu_item 4 "All countries (18)"
+  menu_item 4 "All countries (28)"
   menu_item 5 "Add one country (show country list, pick one by one)"
   menu_item 6 "Recommended 11 countries"
   menu_item 7 "Status"
@@ -3275,7 +3373,7 @@ menu_install() {
     log "---------- Which countries to install? / کدام کشورها نصب شوند؟ ----------"
     log ""
     menu_item 1 "Recommended 11 countries (default) / ۱۱ کشور پیشنهادی"
-    menu_item 2 "All 18 countries / همه ۱۸ کشور"
+    menu_item 2 "All 28 countries / همه ۲۸ کشور"
     menu_item 3 "Pick countries one by one / انتخاب تک‌تک کشورها"
     log ""
     printf '%s' "${C_BOLD}${C_YELLOW}Your choice [1-3] (Enter=1): ${C_RESET}"
