@@ -3108,8 +3108,8 @@ parse_args() {
       --template-port=*) XUI_TEMPLATE_PORT=${1#--template-port=}; shift ;;
       --help|-h) usage; exit 0 ;;
       --version) echo "$VERSION"; exit 0 ;;
-      add|remove|status|pick|xui|help|install|menu|update|update-post|uninstall|cdn)
-        COMMAND=$1
+      add|remove|status|pick|xui|help|install|menu|update|update-post|uninstall|cdn|surfshark)
+        if [ "$COMMAND" = "menu" ]; then COMMAND=$1; else CMD_ARGS+=("$1"); fi
         shift
         ;;
       -*) die "Unknown option: $1  (try --help)" ;;
@@ -3263,7 +3263,8 @@ show_main_menu() {
   menu_item 6 "Recommended 11 countries"
   menu_item 7 "Status"
   menu_item 8 "Enable CDN with domain ${C_DIM}(optional, all countries over one port)"
-  menu_item 9 "Exit"
+  menu_item 9 "Surfshark (100 countries: Install / Change Key / Remove / Status) / مدیریت سورف‌شارک"
+  menu_item 0 "Exit / خروج"
   printf '%s\n' "${bar}========================================${C_RESET}"
   printf '%s\n' "${C_DIM}Tip: type  xui  to auto-add inbounds to the x-ui panel (optional).${C_RESET}"
   log ""
@@ -3547,6 +3548,636 @@ update_post() {
   log "Type  multi  to open the menu again. / برای باز کردن منو بنویس: multi"
 }
 
+
+# =============================================================================
+# Surfshark WireGuard Multi-Country Management (100 Countries)
+# مدیریت ۱۰۰ کشور سورف‌شارک (نصب، تعویض کلید، حذف تمیز، وضعیت)
+# =============================================================================
+
+SURFSHARK_NGINX_CONF="/etc/nginx/conf.d/vpn-multi-location.conf"
+SURFSHARK_XUI_DB="/etc/x-ui/x-ui.db"
+
+surfshark_status() {
+  local xui_st="inactive" nginx_st="inactive" ram_mb
+  if is_systemd; then
+    xui_st=$(systemctl is-active x-ui 2>/dev/null || echo "inactive")
+    nginx_st=$(systemctl is-active nginx 2>/dev/null || echo "inactive")
+  fi
+  ram_mb=$(mem_available_mb)
+  python3 - "$SURFSHARK_XUI_DB" "$SURFSHARK_NGINX_CONF" "$xui_st" "$nginx_st" "$ram_mb" <<'PYEOF'
+import sys, os, re, json, sqlite3
+
+db_path, nginx_path, xui_st, nginx_st, ram_mb = sys.argv[1:6]
+ws_cnt = tcp_cnt = wg_outs = wg_rules = ng_blocks = 0
+db_ok = os.path.isfile(db_path)
+
+if db_ok:
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        cur = con.cursor()
+        ws_cnt = cur.execute("SELECT COUNT(*) FROM inbounds WHERE port BETWEEN 21000 AND 21099").fetchone()[0]
+        tcp_cnt = cur.execute("SELECT COUNT(*) FROM inbounds WHERE port BETWEEN 31000 AND 31099").fetchone()[0]
+        row = cur.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
+        if row and row[0]:
+            cfg = json.loads(row[0])
+            wg_outs = sum(1 for o in cfg.get("outbounds", []) if str(o.get("tag", "")).startswith("wg-"))
+            wg_rules = sum(1 for r in cfg.get("routing", {}).get("rules", []) if str(r.get("outboundTag", "")).startswith("wg-"))
+        con.close()
+    except Exception as e:
+        print(f"خطا در خواندن دیتابیس x-ui: {e}")
+
+if os.path.isfile(nginx_path):
+    try:
+        with open(nginx_path, "r", encoding="utf-8", errors="ignore") as f:
+            txt = f.read()
+        ng_blocks = len(re.findall(r"proxy_pass\s+http://127\.0\.0\.1:210\d\d\s*;", txt))
+    except Exception:
+        pass
+
+print("")
+print("========== وضعیت سورف‌شارک (Surfshark Status) ==========")
+if not db_ok:
+    print(f"  دیتابیس 3x-ui یافت نشد: {db_path}")
+print(f"  اینباندهای WS (پورت 21000-21099) : {ws_cnt}")
+print(f"  اینباندهای TCP (پورت 31000-31099): {tcp_cnt}")
+print(f"  مجموع اینباندهای سورف‌شارک       : {ws_cnt + tcp_cnt}")
+print(f"  خروجی‌های WireGuard (wg-*)       : {wg_outs}")
+print(f"  قوانین مسیریابی (wg-*)           : {wg_rules}")
+print(f"  بلوک‌های Nginx (WS)              : {ng_blocks}")
+print(f"  سرویس x-ui                       : {xui_st}")
+print(f"  سرویس nginx                      : {nginx_st}")
+print(f"  رم آزاد سرور                     : {ram_mb} MB")
+print("========================================================")
+print("")
+PYEOF
+}
+
+surfshark_validate_key() {
+  python3 - "$1" <<'PYEOF'
+import sys, base64
+key = sys.argv[1].strip()
+try:
+    raw = base64.b64decode(key, validate=True)
+    if len(raw) == 32:
+        sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PYEOF
+}
+
+surfshark_install() {
+  need_root
+  if [ ! -f "$SURFSHARK_XUI_DB" ]; then
+    warn "دیتابیس 3x-ui در مسیر $SURFSHARK_XUI_DB پیدا نشد."
+    return 1
+  fi
+
+  local existing
+  existing=$(python3 - "$SURFSHARK_XUI_DB" <<'PYEOF'
+import sys, json, sqlite3
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+cur = con.cursor()
+c1 = cur.execute("SELECT COUNT(*) FROM inbounds WHERE (port BETWEEN 21000 AND 21099) OR (port BETWEEN 31000 AND 31099)").fetchone()[0]
+row = cur.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
+c2 = 0
+if row and row[0]:
+    cfg = json.loads(row[0])
+    c2 = sum(1 for o in cfg.get("outbounds", []) if str(o.get("tag", "")).startswith("wg-"))
+con.close()
+print(c1 + c2)
+PYEOF
+)
+  if [ "${existing:-0}" -gt 0 ]; then
+    warn "کشورهای سورف‌شارک قبلاً نصب شده‌اند!"
+    log "  - برای تعویض کلید اکانت جدید، گزینه 2 را بزنید."
+    log "  - برای نصب مجدد، ابتدا گزینه 3 (حذف کامل) را بزنید."
+    return 0
+  fi
+
+  log ""
+  log "========== نصب ۱۰۰ کشور سورف‌شارک (WireGuard) =========="
+  log "کلید خصوصی WireGuard (Özel anahtar / PrivateKey) اکانت سورف‌شارک را وارد کنید:"
+  printf '%s' "${C_BOLD}${C_YELLOW}PrivateKey: ${C_RESET}"
+  local wg_key=""
+  read -r wg_key || return 1
+  wg_key=$(printf '%s' "$wg_key" | tr -d '[:space:]')
+  if ! surfshark_validate_key "$wg_key"; then
+    warn "کلید وارد شده معتبر نیست! کلید WireGuard باید Base64 دقیقاً ۳۲ بایتی (۴۴ کاراکتر) باشد."
+    return 1
+  fi
+
+  local ts bdir
+  ts=$(date +%Y%m%d-%H%M%S)
+  bdir="/root/backup-surfshark-install-${ts}"
+  mkdir -p "$bdir"
+  cp -a "$SURFSHARK_XUI_DB" "$bdir/x-ui.db"
+  [ -f "$SURFSHARK_NGINX_CONF" ] && cp -a "$SURFSHARK_NGINX_CONF" "$bdir/vpn-multi-location.conf"
+  ok "بکاپ کامل قبل از نصب در $bdir ذخیره شد."
+
+  log "در حال دریافت لیست سرورهای WireGuard و افزودن کشورها به 3x-ui..."
+  if ! SURFSHARK_WG_KEY="$wg_key" python3 - "$SURFSHARK_XUI_DB" "$SURFSHARK_NGINX_CONF" "$bdir" <<'PYEOF'
+import os, sys, json, re, uuid, sqlite3, urllib.request
+
+db_path, nginx_path, bdir = sys.argv[1:4]
+wg_key = os.environ["SURFSHARK_WG_KEY"].strip()
+
+def flag_from_cc(cc):
+    cc = (cc or "").upper()
+    if len(cc) != 2 or not cc.isalpha():
+        return ""
+    return chr(0x1F1E6 + ord(cc[0]) - ord('A')) + chr(0x1F1E6 + ord(cc[1]) - ord('A'))
+
+req = urllib.request.Request(
+    "https://api.surfshark.com/v4/server/clusters/generic",
+    headers={"User-Agent": "Mozilla/5.0"}
+)
+with urllib.request.urlopen(req, timeout=30) as resp:
+    clusters = json.loads(resp.read().decode("utf-8"))
+
+by_cc = {}
+for item in clusters:
+    pub = item.get("pubKey")
+    host = item.get("connectionName")
+    cc = (item.get("countryCode") or "").upper()
+    cname = (item.get("country") or "").strip()
+    load = item.get("load", 999)
+    if not (pub and host and len(cc) == 2 and cname):
+        continue
+    if cc not in by_cc or load < by_cc[cc]["load"]:
+        by_cc[cc] = {"cc": cc, "country": cname, "host": host, "pubKey": pub, "load": load}
+
+countries = sorted(by_cc.values(), key=lambda x: x["country"].lower())[:100]
+if not countries:
+    raise RuntimeError("No WireGuard clusters returned from API")
+
+con = sqlite3.connect(db_path)
+cur = con.cursor()
+
+row = cur.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
+if not row or not row[0]:
+    raise RuntimeError("xrayTemplateConfig not found in x-ui.db")
+with open(os.path.join(bdir, "xrayTemplateConfig.json"), "w", encoding="utf-8") as f:
+    f.write(row[0])
+cfg = json.loads(row[0])
+
+inb_cols = [r[1] for r in cur.execute("PRAGMA table_info(inbounds)").fetchall()]
+all_inbounds = cur.execute("SELECT * FROM inbounds ORDER BY id ASC").fetchall()
+
+def row_to_dict(r):
+    return dict(zip(inb_cols, r))
+
+existing_remarks = []
+ws_tpl = None
+tcp_tpl = None
+for r in all_inbounds:
+    d = row_to_dict(r)
+    existing_remarks.append((d.get("remark") or "").lower())
+    try:
+        ss = json.loads(d.get("stream_settings") or "{}")
+    except Exception:
+        ss = {}
+    net = ss.get("network", "")
+    sec = ss.get("security", "")
+    port = d.get("port", 0)
+    if net == "ws" and d.get("listen") == "127.0.0.1":
+        if ws_tpl is None or (20000 <= port <= 20999 and not (20000 <= ws_tpl["port"] <= 20999)):
+            ws_tpl = d
+    elif net == "tcp" and sec == "tls":
+        if tcp_tpl is None or (30000 <= port <= 30999 and not (30000 <= tcp_tpl["port"] <= 30999)):
+            tcp_tpl = d
+
+if ws_tpl is None and tcp_tpl is None:
+    raise RuntimeError("هیچ اینباند الگوی WS یا TCP+TLS در پنل پیدا نشد.")
+
+tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+has_client_inbounds = "client_inbounds" in tables
+
+tpl_ws_clients = []
+tpl_tcp_clients = []
+if has_client_inbounds:
+    if ws_tpl:
+        tpl_ws_clients = cur.execute(
+            "SELECT client_id, flow_override, created_at FROM client_inbounds WHERE inbound_id=?",
+            (ws_tpl["id"],)
+        ).fetchall()
+    if tcp_tpl:
+        tpl_tcp_clients = cur.execute(
+            "SELECT client_id, flow_override, created_at FROM client_inbounds WHERE inbound_id=?",
+            (tcp_tpl["id"],)
+        ).fetchall()
+    if not tpl_ws_clients and "clients" in tables:
+        tpl_ws_clients = [(r[0], "", 0) for r in cur.execute("SELECT id FROM clients").fetchall()]
+    if not tpl_tcp_clients and "clients" in tables:
+        tpl_tcp_clients = [(r[0], "", 0) for r in cur.execute("SELECT id FROM clients").fetchall()]
+
+def remark_overlaps(country_name):
+    low = country_name.lower()
+    for rem in existing_remarks:
+        if re.search(r"\b" + re.escape(low) + r"\b", rem):
+            return True
+    return False
+
+ws_domain = ""
+if ws_tpl:
+    try:
+        wss = json.loads(ws_tpl["stream_settings"])
+        ws_domain = wss.get("wsSettings", {}).get("host", "")
+        if not ws_domain and wss.get("externalProxy"):
+            ws_domain = wss["externalProxy"][0].get("dest", "")
+    except Exception:
+        ws_domain = ""
+
+nginx_snippets = []
+outbounds = cfg.setdefault("outbounds", [])
+rules = cfg.setdefault("routing", {}).setdefault("rules", [])
+
+insert_cols = [c for c in inb_cols if c != "id"]
+insert_sql = f"INSERT INTO inbounds ({','.join(insert_cols)}) VALUES ({','.join('?' for _ in insert_cols)})"
+
+added_ws = 0
+added_tcp = 0
+
+for idx, c in enumerate(countries):
+    cc_low = c["cc"].lower()
+    cname = c["country"]
+    flag = flag_from_cc(c["cc"])
+    suffix = " 2" if remark_overlaps(cname) else ""
+    base_label = f"{flag} {cname}{suffix}".strip()
+    wg_tag = f"wg-{cc_low}"
+    inbound_tags = []
+
+    if ws_tpl:
+        ws_port = 21000 + idx
+        ws_tag = f"in-{ws_port}-ws"
+        ws_path = f"/{uuid.uuid4().hex[:8]}-{cc_low}2"
+        d = dict(ws_tpl)
+        d["up"] = 0
+        d["down"] = 0
+        d["port"] = ws_port
+        d["tag"] = ws_tag
+        d["remark"] = f"{base_label} WS"
+        d["listen"] = "127.0.0.1"
+        d["enable"] = 1
+        ss = json.loads(d["stream_settings"])
+        ss.setdefault("wsSettings", {})["path"] = ws_path
+        d["stream_settings"] = json.dumps(ss, ensure_ascii=False)
+        cur.execute(insert_sql, [d[col] for col in insert_cols])
+        new_id = cur.lastrowid
+        if has_client_inbounds and tpl_ws_clients:
+            cur.executemany(
+                "INSERT OR IGNORE INTO client_inbounds (client_id, inbound_id, flow_override, created_at) VALUES (?, ?, ?, ?)",
+                [(cid, new_id, fl, cr) for (cid, fl, cr) in tpl_ws_clients]
+            )
+        inbound_tags.append(ws_tag)
+        added_ws += 1
+        host_header = ws_domain if ws_domain else "$host"
+        nginx_snippets.append(
+            f"    # {base_label} WS\n"
+            f"    location = {ws_path} {{\n"
+            f"        proxy_pass http://127.0.0.1:{ws_port};\n"
+            f"        proxy_http_version 1.1;\n"
+            f"        proxy_set_header Upgrade $http_upgrade;\n"
+            f"        proxy_set_header Connection \"upgrade\";\n"
+            f"        proxy_set_header Host {host_header};\n"
+            f"        proxy_set_header X-Real-IP $remote_addr;\n"
+            f"        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+            f"        proxy_read_timeout 86400s;\n"
+            f"        proxy_send_timeout 86400s;\n"
+            f"        proxy_buffering off;\n"
+            f"    }}\n"
+        )
+
+    if tcp_tpl:
+        tcp_port = 31000 + idx
+        tcp_tag = f"in-{tcp_port}-tcp"
+        d = dict(tcp_tpl)
+        d["up"] = 0
+        d["down"] = 0
+        d["port"] = tcp_port
+        d["tag"] = tcp_tag
+        d["remark"] = f"{base_label} TCP"
+        d["enable"] = 1
+        cur.execute(insert_sql, [d[col] for col in insert_cols])
+        new_id = cur.lastrowid
+        if has_client_inbounds and tpl_tcp_clients:
+            cur.executemany(
+                "INSERT OR IGNORE INTO client_inbounds (client_id, inbound_id, flow_override, created_at) VALUES (?, ?, ?, ?)",
+                [(cid, new_id, fl, cr) for (cid, fl, cr) in tpl_tcp_clients]
+            )
+        inbound_tags.append(tcp_tag)
+        added_tcp += 1
+
+    outbounds.append({
+        "tag": wg_tag,
+        "protocol": "wireguard",
+        "settings": {
+            "secretKey": wg_key,
+            "address": ["10.14.0.2/16"],
+            "peers": [{
+                "publicKey": c["pubKey"],
+                "endpoint": f"{c['host']}:51820"
+            }],
+            "mtu": 1420
+        }
+    })
+    rules.append({
+        "type": "field",
+        "inboundTag": inbound_tags,
+        "outboundTag": wg_tag
+    })
+
+cur.execute("UPDATE settings SET value=? WHERE key='xrayTemplateConfig'", (json.dumps(cfg, ensure_ascii=False),))
+con.commit()
+con.close()
+
+if nginx_snippets and os.path.isfile(nginx_path):
+    with open(nginx_path, "r", encoding="utf-8") as f:
+        ntxt = f.read()
+    block = "\n    # --- BEGIN SURFSHARK WG BLOCKS ---\n" + "\n".join(nginx_snippets) + "    # --- END SURFSHARK WG BLOCKS ---\n"
+    pos = ntxt.rfind("}")
+    if pos == -1:
+        raise RuntimeError("Invalid nginx config: missing closing brace")
+    ntxt = ntxt[:pos] + block + ntxt[pos:]
+    with open(nginx_path, "w", encoding="utf-8") as f:
+        f.write(ntxt)
+
+print(f"OK: {len(countries)} countries added (WS={added_ws}, TCP={added_tcp})")
+PYEOF
+  then
+    warn "خطا در هنگام نصب؛ در حال برگرداندن بکاپ..."
+    cp -a "$bdir/x-ui.db" "$SURFSHARK_XUI_DB"
+    [ -f "$bdir/vpn-multi-location.conf" ] && cp -a "$bdir/vpn-multi-location.conf" "$SURFSHARK_NGINX_CONF"
+    return 1
+  fi
+
+  if [ -f "$SURFSHARK_NGINX_CONF" ] && command -v nginx >/dev/null 2>&1; then
+    if nginx -t; then
+      systemctl reload nginx >/dev/null 2>&1 || true
+    else
+      warn "تست nginx ناموفق بود! در حال برگرداندن بکاپ..."
+      cp -a "$bdir/x-ui.db" "$SURFSHARK_XUI_DB"
+      [ -f "$bdir/vpn-multi-location.conf" ] && cp -a "$bdir/vpn-multi-location.conf" "$SURFSHARK_NGINX_CONF"
+      return 1
+    fi
+  fi
+
+  if is_systemd; then
+    systemctl restart x-ui
+    sleep 2
+    ok "وضعیت سرویس x-ui: $(systemctl is-active x-ui 2>/dev/null || echo unknown)"
+  fi
+  ok "نصب ۱۰۰ کشور سورف‌شارک با موفقیت انجام شد."
+}
+
+surfshark_change_key() {
+  need_root
+  if [ ! -f "$SURFSHARK_XUI_DB" ]; then
+    warn "دیتابیس 3x-ui در مسیر $SURFSHARK_XUI_DB پیدا نشد."
+    return 1
+  fi
+
+  log ""
+  log "========== تعویض کلید اکانت جدید سورف‌شارک =========="
+  log "کلید خصوصی جدید WireGuard (Özel anahtar / PrivateKey) را وارد کنید:"
+  printf '%s' "${C_BOLD}${C_YELLOW}New PrivateKey: ${C_RESET}"
+  local new_key=""
+  read -r new_key || return 1
+  new_key=$(printf '%s' "$new_key" | tr -d '[:space:]')
+  if ! surfshark_validate_key "$new_key"; then
+    warn "کلید وارد شده معتبر نیست! کلید WireGuard باید Base64 دقیقاً ۳۲ بایتی (۴۴ کاراکتر) باشد."
+    return 1
+  fi
+
+  local ts bdir
+  ts=$(date +%Y%m%d-%H%M%S)
+  bdir="/root/backup-surfshark-key-${ts}"
+  mkdir -p "$bdir"
+  cp -a "$SURFSHARK_XUI_DB" "$bdir/x-ui.db"
+  ok "بکاپ دیتابیس در $bdir/x-ui.db ذخیره شد."
+
+  if ! SURFSHARK_NEW_KEY="$new_key" python3 - "$SURFSHARK_XUI_DB" <<'PYEOF'
+import os, sys, json, sqlite3
+
+db_path = sys.argv[1]
+new_key = os.environ["SURFSHARK_NEW_KEY"].strip()
+
+con = sqlite3.connect(db_path)
+cur = con.cursor()
+row = cur.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
+if not row or not row[0]:
+    raise RuntimeError("xrayTemplateConfig not found")
+cfg = json.loads(row[0])
+
+updated = 0
+for o in cfg.get("outbounds", []):
+    if str(o.get("tag", "")).startswith("wg-") and o.get("protocol") == "wireguard":
+        o.setdefault("settings", {})["secretKey"] = new_key
+        updated += 1
+
+if updated == 0:
+    con.close()
+    print("WARN: هیچ خروجی WireGuard (wg-*) در پنل پیدا نشد.")
+    sys.exit(2)
+
+cur.execute("UPDATE settings SET value=? WHERE key='xrayTemplateConfig'", (json.dumps(cfg, ensure_ascii=False),))
+con.commit()
+con.close()
+print(f"OK: کلید خصوصی برای {updated} کشور با موفقیت جایگزین شد.")
+PYEOF
+  then
+    warn "تعویض کلید انجام نشد."
+    return 1
+  fi
+
+  if is_systemd; then
+    systemctl restart x-ui
+    sleep 2
+    local st
+    st=$(systemctl is-active x-ui 2>/dev/null || echo unknown)
+    if [ "$st" = "active" ]; then
+      ok "سرویس x-ui ری‌استارت شد و فعال است (active)."
+    else
+      warn "وضعیت سرویس x-ui: $st"
+    fi
+  fi
+}
+
+surfshark_remove() {
+  need_root
+  if [ ! -f "$SURFSHARK_XUI_DB" ]; then
+    warn "دیتابیس 3x-ui در مسیر $SURFSHARK_XUI_DB پیدا نشد."
+    return 1
+  fi
+
+  log ""
+  log "========== حذف کامل کشورهای سورف‌شارک =========="
+  log "این عملیات فقط اینباندهای سورف‌شارک (پورت‌های 21000-21099 و 31000-31099)،"
+  log "خروجی‌های wg-* و بلوک‌های Nginx مربوط به آن‌ها را حذف می‌کند."
+  log "کاربران فعلی و جدید، ۲۸ کشور سایفون، WARP و Direct کاملاً حفظ می‌شوند."
+  printf '%s' "${C_BOLD}${C_RED}برای تایید کلمه yes یا بله را وارد کنید: ${C_RESET}"
+  local ans=""
+  read -r ans || return 1
+  ans=$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+  if [ "$ans" != "yes" ] && [ "$ans" != "بله" ]; then
+    log "عملیات لغو شد."
+    return 0
+  fi
+
+  local ts bdir
+  ts=$(date +%Y%m%d-%H%M%S)
+  bdir="/root/backup-surfshark-remove-${ts}"
+  mkdir -p "$bdir"
+  cp -a "$SURFSHARK_XUI_DB" "$bdir/x-ui.db"
+  [ -f "$SURFSHARK_NGINX_CONF" ] && cp -a "$SURFSHARK_NGINX_CONF" "$bdir/vpn-multi-location.conf"
+  ok "بکاپ قبل از حذف در $bdir ذخیره شد."
+
+  if ! python3 - "$SURFSHARK_XUI_DB" "$SURFSHARK_NGINX_CONF" <<'PYEOF'
+import os, sys, re, json, sqlite3
+
+db_path, nginx_path = sys.argv[1:3]
+con = sqlite3.connect(db_path)
+cur = con.cursor()
+
+rows = cur.execute(
+    "SELECT id, tag FROM inbounds WHERE (port BETWEEN 21000 AND 21099) OR (port BETWEEN 31000 AND 31099)"
+).fetchall()
+inb_ids = [r[0] for r in rows]
+inb_tags = {r[1] for r in rows if r[1]}
+
+tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+del_ci = 0
+if inb_ids:
+    ph = ",".join("?" for _ in inb_ids)
+    if "client_inbounds" in tables:
+        cur.execute(f"DELETE FROM client_inbounds WHERE inbound_id IN ({ph})", inb_ids)
+        del_ci = cur.rowcount
+    if "inbound_client_ips" in tables:
+        cur.execute(f"DELETE FROM inbound_client_ips WHERE inbound_id IN ({ph})", inb_ids)
+    if "client_traffics" in tables:
+        cur.execute(f"DELETE FROM client_traffics WHERE inbound_id IN ({ph})", inb_ids)
+    cur.execute(f"DELETE FROM inbounds WHERE id IN ({ph})", inb_ids)
+
+row = cur.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
+del_outs = del_rules = 0
+if row and row[0]:
+    cfg = json.loads(row[0])
+    old_outs = cfg.get("outbounds", [])
+    new_outs = [o for o in old_outs if not str(o.get("tag", "")).startswith("wg-")]
+    del_outs = len(old_outs) - len(new_outs)
+    cfg["outbounds"] = new_outs
+
+    old_rules = cfg.get("routing", {}).get("rules", [])
+    new_rules = []
+    for r in old_rules:
+        ot = str(r.get("outboundTag", ""))
+        itags = set(r.get("inboundTag", []) if isinstance(r.get("inboundTag"), list) else [])
+        if ot.startswith("wg-") or (itags and itags.issubset(inb_tags)):
+            del_rules += 1
+        else:
+            new_rules.append(r)
+    cfg.setdefault("routing", {})["rules"] = new_rules
+    cur.execute("UPDATE settings SET value=? WHERE key='xrayTemplateConfig'", (json.dumps(cfg, ensure_ascii=False),))
+
+con.commit()
+con.close()
+
+del_ng = 0
+if os.path.isfile(nginx_path):
+    with open(nginx_path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+    out_lines = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        if ("AUTO-ADDED MULTI-COUNTRY WG BLOCKS" in ln) or ("BEGIN SURFSHARK WG BLOCKS" in ln) or ("END SURFSHARK WG BLOCKS" in ln):
+            i += 1
+            continue
+        if re.match(r"^\s*location\s*=\s*/\S+\s*\{", ln):
+            j = i
+            block_lines = []
+            depth = 0
+            while j < n:
+                block_lines.append(lines[j])
+                depth += lines[j].count("{") - lines[j].count("}")
+                j += 1
+                if depth <= 0:
+                    break
+            block_txt = "".join(block_lines)
+            if re.search(r"proxy_pass\s+http://127\.0\.0\.1:210\d\d\s*;", block_txt):
+                while out_lines and out_lines[-1].strip() == "":
+                    out_lines.pop()
+                if out_lines and re.match(r"^\s*#.*WS\s*$", out_lines[-1]):
+                    out_lines.pop()
+                del_ng += 1
+                i = j
+                continue
+        out_lines.append(ln)
+        i += 1
+    with open(nginx_path, "w", encoding="utf-8") as f:
+        f.writelines(out_lines)
+
+print(f"OK: {len(inb_ids)} اینباند، {del_ci} اتصال کاربر-اینباند، {del_outs} خروجی WG، {del_rules} قانون مسیریابی و {del_ng} بلوک Nginx حذف شد.")
+PYEOF
+  then
+    warn "خطا در حذف؛ در حال برگرداندن بکاپ..."
+    cp -a "$bdir/x-ui.db" "$SURFSHARK_XUI_DB"
+    [ -f "$bdir/vpn-multi-location.conf" ] && cp -a "$bdir/vpn-multi-location.conf" "$SURFSHARK_NGINX_CONF"
+    return 1
+  fi
+
+  if [ -f "$SURFSHARK_NGINX_CONF" ] && command -v nginx >/dev/null 2>&1; then
+    if nginx -t; then
+      systemctl reload nginx >/dev/null 2>&1 || true
+    else
+      warn "تست nginx ناموفق بود! در حال برگرداندن بکاپ nginx..."
+      [ -f "$bdir/vpn-multi-location.conf" ] && cp -a "$bdir/vpn-multi-location.conf" "$SURFSHARK_NGINX_CONF"
+      nginx -t && systemctl reload nginx >/dev/null 2>&1 || true
+      return 1
+    fi
+  fi
+
+  if is_systemd; then
+    systemctl restart x-ui
+    sleep 2
+    ok "وضعیت سرویس x-ui: $(systemctl is-active x-ui 2>/dev/null || echo unknown)"
+  fi
+  ok "حذف کامل کشورهای سورف‌شارک با موفقیت انجام شد (کاربران و سایفون دست‌نخورده ماندند)."
+}
+
+menu_surfshark() {
+  need_root
+  setup_colors
+  if [ "${1:-}" = "status" ]; then
+    surfshark_status
+    return 0
+  fi
+  local sc
+  while true; do
+    local bar="${C_CYAN}${C_BOLD}"
+    log ""
+    printf '%s\n' "${bar}==========${C_RESET} ${C_BOLD}${C_WHITE}مدیریت سورف‌شارک (Surfshark)${C_RESET} ${bar}==========${C_RESET}"
+    menu_item 1 "نصب ۱۰۰ کشور سورف‌شارک (Install 100 countries)"
+    menu_item 2 "تعویض کلید اکانت جدید (Change WireGuard PrivateKey)"
+    menu_item 3 "حذف کامل کشورهای سورف‌شارک (Clean Remove)"
+    menu_item 4 "وضعیت فعلی سورف‌شارک (Status)"
+    menu_item 0 "بازگشت به منوی اصلی (Back)"
+    printf '%s\n' "${bar}====================================================${C_RESET}"
+    log ""
+    printf '%s' "${C_BOLD}${C_YELLOW}انتخاب شما [0-4]: ${C_RESET}"
+    read -r sc || sc=0
+    case "$(echo "$sc" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+      1) surfshark_install || true; read -r -p "برای ادامه Enter بزنید... " _ || true ;;
+      2) surfshark_change_key || true; read -r -p "برای ادامه Enter بزنید... " _ || true ;;
+      3) surfshark_remove || true; read -r -p "برای ادامه Enter بزنید... " _ || true ;;
+      4) surfshark_status || true; read -r -p "برای ادامه Enter بزنید... " _ || true ;;
+      0|q|quit|exit|back) return 0 ;;
+      "") ;;
+      *) warn "لطفاً عددی بین 0 تا 4 وارد کنید." ;;
+    esac
+  done
+}
 main_menu() {
   need_root
   local c
@@ -3557,8 +4188,8 @@ main_menu() {
     log "RAM free: $(mem_available_mb) MB    Installed countries: $(installed_count)"
     print_selected
     log ""
-    printf '%s' "${C_BOLD}${C_YELLOW}Your choice [1-9]: ${C_RESET}"
-    read -r c || c=9
+    printf '%s' "${C_BOLD}${C_YELLOW}Your choice [0-9]: ${C_RESET}"
+    read -r c || c=0
     case "$(echo "$c" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
       1) menu_install ;;
       2) menu_uninstall ;;
@@ -3571,10 +4202,11 @@ main_menu() {
         read -r -p "Press Enter to go back... " _ || true
         ;;
       8) menu_cdn || true ;;
-      9|q|quit|exit) log "Bye. / خدانگهدار. (type 'multi' to come back)"; exit 0 ;;
+      9|surfshark) menu_surfshark || true ;;
+      0|q|quit|exit) log "Bye. / خدانگهدار. (type 'multi' to come back)"; exit 0 ;;
       xui) menu_xui ;;
       "") ;;
-      *) warn "Please type a number from 1 to 9. / یک عدد از 1 تا 9 وارد کن." ;;
+      *) warn "Please type a number from 0 to 9. / یک عدد از 0 تا 9 وارد کن." ;;
     esac
   done
 }
@@ -3697,6 +4329,9 @@ main() {
       ;;
     cdn)
       if [ "$CDN_MUX" = 1 ]; then cdn_mux "${CMD_ARGS[0]:-}"; else cdn_enable "${CMD_ARGS[0]:-}"; fi
+      ;;
+    surfshark)
+      menu_surfshark "${CMD_ARGS[0]:-}"
       ;;
     update) update_cmd ;;
     update-post) need_root; update_post ;;
